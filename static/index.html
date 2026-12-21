@@ -1,0 +1,99 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Albert Chat</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <h1>Albert Chat</h1>
+    <div class="controls">
+      <label for="model">Model</label>
+      <select id="model"></select>
+      <label for="context">Context</label>
+      <select id="context"></select>
+      <button id="edit-context" title="Edit selected context">✎</button>
+      <button id="theme-toggle" title="Toggle day/night mode">🌙</button>
+    </div>
+  </header>
+
+  <div class="layout">
+    <aside class="sidebar">
+      <div class="sidebar-header">
+        <span class="sidebar-title">Conversations</span>
+        <button id="new-chat" title="Start a new conversation in this folder">＋ New chat</button>
+      </div>
+      <div class="tree" id="tree"></div>
+      <div class="sidebar-footer">
+        <button id="edit-folder" title="Create or delete folders">🗂 Folders</button>
+      </div>
+    </aside>
+
+    <div class="resizer" title="Drag to resize sidebar"></div>
+
+    <div class="main-col">
+      <main id="chat" class="chat" aria-live="polite"></main>
+      <footer class="composer">
+        <div class="composer-attachments" id="attachments"></div>
+        <div class="composer-row">
+          <button id="upload" title="Attach an image or audio file" type="button">📎</button>
+          <input type="file" id="file-input" accept="image/*,audio/*" hidden />
+          <label class="icon-toggle" title="Web search">
+            <input type="checkbox" id="websearch" hidden />
+            <span class="icon">🌐</span>
+          </label>
+          <label class="icon-toggle" title="Deep thinking">
+            <input type="checkbox" id="deepthinking" hidden />
+            <span class="icon">🧠</span>
+          </label>
+          <textarea id="input" rows="1" placeholder="Message Albert… (Enter to send, Shift+Enter for newline)"></textarea>
+          <button id="send">Send</button>
+        </div>
+      </footer>
+    </div>
+  </div>
+
+  <dialog id="context-dialog">
+    <form method="dialog" class="context-form">
+      <h2>Edit context</h2>
+      <label for="context-name">Name</label>
+      <input id="context-name" type="text" placeholder="my-context" required />
+      <label for="context-content">Content (system prompt)</label>
+      <textarea id="context-content" rows="10" placeholder="You are a helpful assistant…"></textarea>
+      <div class="dialog-actions">
+        <button value="cancel" id="context-cancel">Cancel</button>
+        <button value="delete" id="context-delete" class="danger">Delete</button>
+        <button value="save" id="context-save" class="primary">Save</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="folder-dialog">
+    <form method="dialog" class="context-form">
+      <h2>Folders</h2>
+      <label for="folder-name">New folder name</label>
+      <div class="folder-create-row">
+        <input id="folder-name" type="text" placeholder="my-folder" />
+        <button value="create" id="folder-create" class="primary">Create</button>
+      </div>
+      <label for="folder-delete-select">Delete folder</label>
+      <div class="folder-create-row">
+        <select id="folder-delete-select"></select>
+        <button value="delete" id="folder-delete" class="danger">Delete</button>
+      </div>
+      <div class="dialog-actions">
+        <button value="cancel" id="folder-cancel">Close</button>
+      </div>
+    </form>
+  </dialog>
+
+  <link rel="stylesheet" href="vendor/katex/katex.min.css">
+  <script src="vendor/marked.min.js"></script>
+  <script src="vendor/mermaid.min.js"></script>
+  <script src="vendor/katex/katex.min.js"></script>
+  <script src="vendor/katex/auto-render.min.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

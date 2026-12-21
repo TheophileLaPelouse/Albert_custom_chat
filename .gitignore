@@ -1,0 +1,6 @@
+/target
+.env
+contexts/*
+!contexts/.gitkeep
+history/*
+!history/.gitkeep
