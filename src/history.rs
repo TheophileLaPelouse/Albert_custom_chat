@@ -5,12 +5,35 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::albert::ChatMessage;
 
+/// A checkpoint: a snapshot of a conversation at a point in time, used to
+/// restore an earlier state (e.g. after stopping a generation, or to rewind
+/// before a message).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct Checkpoint {
+    /// Stable id (e.g. "ck1", "ck2", ...).
+    pub id: String,
+    /// Human-readable label (e.g. "Before: <first words of the message>").
+    pub label: String,
+    /// Unix timestamp (seconds) when the checkpoint was taken.
+    pub created_at: String,
+    /// The conversation messages at the time of the checkpoint.
+    pub messages: Vec<ChatMessage>,
+    /// Partial assistant text captured at the time of the checkpoint (e.g.
+    /// when the user stopped a generation). Empty when the checkpoint was
+    /// taken before a message.
+    #[serde(default)]
+    pub partial: String,
+}
+
 /// A single conversation within a folder.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Conversation {
     pub id: String,
     pub created_at: String,
     pub messages: Vec<ChatMessage>,
+    /// Checkpoints for this conversation, newest first.
+    #[serde(default)]
+    pub checkpoints: Vec<Checkpoint>,
 }
 
 /// Rolling summary of a folder's conversations, produced by the cheap model.
@@ -63,6 +86,7 @@ impl Folder {
             id,
             created_at,
             messages,
+            checkpoints: Vec::new(),
         });
         self.conversations.last().expect("just pushed")
     }

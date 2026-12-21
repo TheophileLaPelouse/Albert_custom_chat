@@ -111,6 +111,12 @@ main.rs — wires everything into AppState, starts server
   events (no `show_thinking` toggle — removed). The frontend shows the thinking block live while
   streaming, then collapses it to a small 💭 icon (`collapseThinking()` in `app.js`); clicking it
   expands again (`expandThinking()`). CSS: `.thinking.collapsed-icon .thinking-toggle`.
+- **Auto-scroll**: while streaming, the chat only auto-scrolls when the user is already near the
+  bottom (`isNearBottom()`, 80px tolerance). Scrolling up disables auto-scroll so streaming never
+  yanks the view down; a floating `#jump-latest` "↓" button appears (`.jump-latest.visible`) and
+  clicking it jumps to the bottom and re-enables auto-scroll. Sending a new message re-enables it.
+  `clearChat()` wipes the chat but keeps the button (never use `chatEl.innerHTML = ""` — it would
+  remove the button, which lives inside `#chat`).
 - **Multimodal content**: `ChatMessage.content` is a `Content` enum (`Text(String)` or `Parts(Vec<ContentPart>)`).
   `ContentPart` is `{type: "text"}` or `{type: "image_url"}` (OpenAI format). `Content::as_text()`
   flattens parts to a string (`[image]` placeholder) for token estimation / summaries.
@@ -173,6 +179,22 @@ cargo clippy --all-targets
 - API smoke test: `curl -s http://localhost:8090/api/tree` (folders+conversations),
   `curl -s http://localhost:8090/api/folders` (names).
 - Full API reference: `README.md` (endpoints table + `POST /api/chat` body + SSE events).
+
+## Build-artifact cleanup (target/ hygiene)
+
+Cargo never prunes stale artifacts: `target/debug/deps` and `target/debug/incremental`
+accumulate old hashed files on every dependency bump / rebuild (this project hit ~2.2 GB
+in `target/` with 7,000+ files). `cargo clean` nukes everything including the warm cache,
+so we use **`cargo-sweep`** (installed once via `cargo install cargo-sweep --locked`).
+
+- `scripts/clean-target.sh` — default mode runs `cargo sweep --maxsize 1GB`: removes the
+  OLDEST artifacts until `target/` is under the cap, so the current build's cache survives.
+  `--time` removes artifacts older than 30 days; `--full` falls back to `cargo clean`.
+  Tune with `SWEEP_MAXSIZE` / `SWEEP_DAYS` env vars. Falls back to `cargo clean` if
+  `cargo-sweep` isn't installed. Preview with `cargo sweep --dry-run --maxsize 1GB`.
+- `Makefile` — `make clean` (size cap) / `make clean-time` / `make clean-full` wrap the
+  script; also `make run` / `make test` / `make lint` shortcuts.
+- Run `make clean` whenever `target/` looks big, or after a dependency bump.
 
 ## Gotchas (learned the hard way)
 

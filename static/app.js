@@ -32,6 +32,45 @@ const uploadBtn = $("#upload");
 const fileInput = $("#file-input");
 const attachmentsEl = $("#attachments");
 const themeToggle = $("#theme-toggle");
+const jumpLatestBtn = $("#jump-latest");
+
+// ---------- Auto-scroll ----------
+// While streaming, the chat only auto-scrolls when the user is already at (or
+// near) the bottom. If they scroll up to read earlier content, streaming no
+// longer yanks them down; a floating "↓" button appears instead, and clicking
+// it jumps back to the latest message and resumes auto-scroll.
+const SCROLL_TOLERANCE = 80; // px from the bottom still counts as "at bottom"
+let autoScrollEnabled = true;
+
+function isNearBottom() {
+  return chatEl.scrollHeight - chatEl.scrollTop - chatEl.clientHeight <= SCROLL_TOLERANCE;
+}
+
+function scrollToBottom() {
+  chatEl.scrollTop = chatEl.scrollHeight;
+}
+
+function updateJumpLatest() {
+  jumpLatestBtn.classList.toggle("visible", !isNearBottom());
+}
+
+function scrollToLatest() {
+  autoScrollEnabled = true;
+  scrollToBottom();
+  updateJumpLatest();
+}
+
+// Clear the chat area, keeping the floating "jump to latest" button (which
+// lives inside #chat). Never use chatEl.innerHTML = "" here — it would wipe
+// the button too.
+function clearChat() {
+  for (const el of [...chatEl.children]) {
+    if (el === jumpLatestBtn) continue;
+    el.remove();
+  }
+  autoScrollEnabled = true;
+  updateJumpLatest();
+}
 
 // ---------- API helpers ----------
 async function api(path, options = {}) {
@@ -105,7 +144,8 @@ function addMessage(role, content, extra = {}) {
     wrap.appendChild(meta);
   }
   chatEl.appendChild(wrap);
-  chatEl.scrollTop = chatEl.scrollHeight;
+  if (autoScrollEnabled) scrollToBottom();
+  updateJumpLatest();
   return { wrap, bubble };
 }
 
@@ -338,6 +378,9 @@ async function sendMessage() {
     : parts;
 
   state.history.push({ role: "user", content: userContent });
+  // Sending a new message re-engages auto-scroll (in case the user had
+  // scrolled up during a previous stream).
+  autoScrollEnabled = true;
   addMessage("user", userContent);
   inputEl.value = "";
   clearAttachments();
@@ -432,12 +475,14 @@ async function sendMessage() {
             full += parsed.content;
             assistant.bubble.classList.remove("typing");
             renderMarkdown(assistant.bubble, full);
-            chatEl.scrollTop = chatEl.scrollHeight;
+            if (autoScrollEnabled) scrollToBottom();
+            updateJumpLatest();
           } else if (parsed.type === "thinking") {
             thinking += parsed.content;
             if (thinkingBubble) {
               thinkingBubble.textContent = thinking;
-              chatEl.scrollTop = chatEl.scrollHeight;
+              if (autoScrollEnabled) scrollToBottom();
+              updateJumpLatest();
             }
           } else if (parsed.type === "done") {
             usage = parsed.usage;
@@ -706,7 +751,7 @@ async function openConversation(folderName, convId) {
     state.conversationId = convId;
     state.history = conv.messages || [];
     localStorage.setItem("folder", folderName);
-    chatEl.innerHTML = "";
+    clearChat();
     for (const m of state.history) addMessage(m.role, m.content);
     highlightActive();
   } catch (e) {
@@ -718,7 +763,7 @@ async function switchFolder(name) {
   state.folder = name;
   state.conversationId = null;
   state.history = [];
-  chatEl.innerHTML = "";
+  clearChat();
   localStorage.setItem("folder", name);
   try {
     const resp = await api(`/api/folders/${encodeURIComponent(name)}`);
@@ -745,7 +790,7 @@ async function switchFolder(name) {
 function newChat() {
   state.conversationId = null;
   state.history = [];
-  chatEl.innerHTML = "";
+  clearChat();
   highlightActive();
   inputEl.focus();
 }
@@ -759,7 +804,7 @@ async function deleteConversation(folderName, convId) {
     if (state.folder === folderName && state.conversationId === convId) {
       state.conversationId = null;
       state.history = [];
-      chatEl.innerHTML = "";
+      clearChat();
     }
     await loadFolders();
   } catch (e) {
@@ -937,6 +982,20 @@ function init() {
   loadContexts();
   loadFolders();
   initResizer();
+
+  // Track whether the user is reading older content: scrolling up disables
+  // auto-scroll (streaming won't yank them down) and shows the "↓" button;
+  // scrolling back to the bottom re-enables it.
+  chatEl.addEventListener("scroll", () => {
+    if (isNearBottom()) {
+      autoScrollEnabled = true;
+      updateJumpLatest();
+    } else {
+      autoScrollEnabled = false;
+      updateJumpLatest();
+    }
+  });
+  jumpLatestBtn.addEventListener("click", scrollToLatest);
 
   sendBtn.addEventListener("click", () => {
     if (state.streaming) {
