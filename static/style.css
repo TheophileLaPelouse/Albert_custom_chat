@@ -384,6 +384,25 @@ button.stop:hover { background: var(--danger); filter: brightness(1.1); }
   border-bottom-right-radius: 4px;
 }
 
+/* Per-message checkpoint pin: small, subtle, appears above the user bubble. */
+.ck-icon {
+  background: none;
+  border: none;
+  cursor: pointer;
+  font-size: 12px;
+  line-height: 1;
+  padding: 2px 4px;
+  margin-bottom: 2px;
+  border-radius: 6px;
+  opacity: 0.45;
+  transition: opacity 0.15s ease, background 0.15s ease;
+}
+
+.ck-icon:hover {
+  opacity: 1;
+  background: rgba(79, 140, 255, 0.12);
+}
+
 .message.assistant .bubble {
   background: var(--assistant-bubble);
   border: 1px solid var(--border);
@@ -558,6 +577,88 @@ button.stop:hover { background: var(--danger); filter: brightness(1.1); }
   cursor: not-allowed;
 }
 
+/* Checkpoints button (composer row) */
+#checkpoints {
+  font-size: 16px;
+  padding: 8px 10px;
+  line-height: 1;
+}
+
+#checkpoints.disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+/* Checkpoint dialog */
+.dialog-hint {
+  color: var(--muted);
+  font-size: 13px;
+  margin: 0 0 8px;
+}
+
+.checkpoint-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 320px;
+  overflow-y: auto;
+}
+
+.checkpoint-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 10px;
+}
+
+.checkpoint-item .ck-label {
+  flex: 1;
+  font-size: 13px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.checkpoint-item .ck-time {
+  font-size: 11px;
+  color: var(--muted);
+  flex-shrink: 0;
+}
+
+.checkpoint-item .ck-partial {
+  font-size: 11px;
+  color: var(--muted);
+  font-style: italic;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 180px;
+}
+
+.checkpoint-item button {
+  background: none;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--text);
+  font-size: 12px;
+  padding: 3px 8px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.checkpoint-item button:hover { border-color: var(--accent); }
+.checkpoint-item button.danger:hover { border-color: var(--danger); color: var(--danger); }
+
+.checkpoint-empty {
+  color: var(--muted);
+  font-size: 13px;
+  text-align: center;
+  padding: 12px;
+}
+
 /* Icon toggles (web search, deep thinking) in the composer row */
 .icon-toggle {
   display: inline-flex;
@@ -591,6 +692,18 @@ button.stop:hover { background: var(--danger); filter: brightness(1.1); }
   border: 1px solid var(--border);
   display: block;
   margin-bottom: 6px;
+}
+
+/* Non-image file reference in a user message */
+.file-ref {
+  display: inline-block;
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 2px 8px;
+  font-size: 12px;
+  color: var(--muted);
+  margin: 0 2px;
 }
 
 /* Dialog */
@@ -678,6 +791,30 @@ dialog::backdrop { background: rgba(0,0,0,0.6); }
 .thinking.collapsed-icon .thinking-toggle:hover {
   border-color: var(--accent);
   background: rgba(79, 140, 255, 0.12);
+}
+
+/* Tool activity (e.g. describe_image) shown above the assistant reply. */
+.tool-status {
+  align-self: flex-start;
+  max-width: 78%;
+  font-size: 12px;
+  color: var(--muted);
+  background: rgba(79, 140, 255, 0.06);
+  border: 1px dashed var(--border);
+  border-radius: 8px;
+  padding: 4px 10px;
+  margin-bottom: 4px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tool-status.running {
+  color: var(--accent-2);
+}
+
+@media (max-width: 640px) {
+  .tool-status { max-width: 92%; }
 }
 
 @media (max-width: 640px) {

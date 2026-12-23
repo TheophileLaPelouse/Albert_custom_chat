@@ -50,6 +50,7 @@
             <input type="checkbox" id="deepthinking" hidden />
             <span class="icon">🧠</span>
           </label>
+          <button id="checkpoints" title="Conversation checkpoints" type="button">📌</button>
           <textarea id="input" rows="1" placeholder="Message Albert… (Enter to send, Shift+Enter for newline)"></textarea>
           <button id="send">Send</button>
         </div>
@@ -89,6 +90,20 @@
         <button value="cancel" id="folder-cancel">Close</button>
       </div>
     </form>
+  </dialog>
+
+  <dialog id="checkpoint-dialog">
+    <div class="context-form">
+      <h2>Checkpoints</h2>
+      <p class="dialog-hint">
+        Checkpoints are snapshots of this conversation. Restore one to rewind
+        to that point (the current state is kept as a new checkpoint first).
+      </p>
+      <div id="checkpoint-list" class="checkpoint-list"></div>
+      <div class="dialog-actions">
+        <button value="cancel" id="checkpoint-cancel" class="primary">Close</button>
+      </div>
+    </div>
   </dialog>
 
   <link rel="stylesheet" href="vendor/katex/katex.min.css">

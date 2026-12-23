@@ -11,7 +11,12 @@ const state = {
   streaming: false,
   abortController: null,
   accessToken: localStorage.getItem("access_token") || "",
-  attachments: [], // [{kind: "image"|"audio", dataUrl?, text?, filename}]
+  attachments: [], // [{kind: "image"|"audio", id, filename, mime?, size?, text?, dataUrl?}]
+  checkpoints: [], // [{id, label, created_at, messages, partial}] — active conversation
+  // When the user sends a steering message while streaming, the current
+  // generation is aborted and a new one starts with the clarification
+  // appended. This flag tells the abort handler not to treat it as a stop.
+  steering: false,
 };
 
 // ---------- DOM helpers ----------
@@ -33,6 +38,9 @@ const fileInput = $("#file-input");
 const attachmentsEl = $("#attachments");
 const themeToggle = $("#theme-toggle");
 const jumpLatestBtn = $("#jump-latest");
+const checkpointsBtn = $("#checkpoints");
+const checkpointDialog = $("#checkpoint-dialog");
+const checkpointList = $("#checkpoint-list");
 
 // ---------- Auto-scroll ----------
 // While streaming, the chat only auto-scrolls when the user is already at (or
@@ -109,6 +117,77 @@ function contentToParts(content) {
   return [{ type: "text", text: String(content ?? "") }];
 }
 
+// Cache of object URLs for stored files (fetched with auth headers).
+const fileThumbCache = new Map();
+async function fileThumbUrl(id) {
+  if (fileThumbCache.has(id)) return fileThumbCache.get(id);
+  try {
+    const resp = await api(`/uploads/${id}`);
+    if (!resp.ok) return null;
+    const blob = await resp.blob();
+    const url = URL.createObjectURL(blob);
+    fileThumbCache.set(id, url);
+    return url;
+  } catch (_) {
+    return null;
+  }
+}
+
+// Render a text segment, replacing file references like
+// "[Fichier: photo.png (image/png, id: abc123)]" with a thumbnail (images)
+// or a small chip (other files).
+function renderTextWithFileRefs(bubble, text) {
+  const refRe = /\[Fichier:\s*([^\]]+?)\s*\(([^,]+),\s*id:\s*([a-f0-9]+)\)\]/g;
+  let last = 0;
+  let m;
+  while ((m = refRe.exec(text)) !== null) {
+    if (m.index > last) {
+      const span = document.createElement("span");
+      span.textContent = text.slice(last, m.index);
+      bubble.appendChild(span);
+    }
+    const filename = m[1].trim();
+    const mime = m[2].trim();
+    const id = m[3].trim();
+    if (mime.startsWith("image/")) {
+      const img = document.createElement("img");
+      img.className = "attached-image";
+      img.alt = filename;
+      img.title = filename;
+      fileThumbUrl(id).then((url) => { if (url) img.src = url; });
+      bubble.appendChild(img);
+    } else {
+      const chip = document.createElement("span");
+      chip.className = "file-ref";
+      chip.textContent = `📎 ${filename}`;
+      bubble.appendChild(chip);
+    }
+    last = m.index + m[0].length;
+  }
+  if (last < text.length) {
+    const span = document.createElement("span");
+    span.textContent = text.slice(last);
+    bubble.appendChild(span);
+  }
+}
+
+// Render a user message: text (with file references) + any legacy raw image
+// parts (data URLs from before files were stored server-side).
+function renderUserContent(bubble, content) {
+  const parts = contentToParts(content);
+  for (const part of parts) {
+    if (part.type === "image_url" && part.image_url && part.image_url.url) {
+      const img = document.createElement("img");
+      img.className = "attached-image";
+      img.src = part.image_url.url;
+      img.alt = "attached image";
+      bubble.appendChild(img);
+    } else if (part.type === "text" && part.text) {
+      renderTextWithFileRefs(bubble, part.text);
+    }
+  }
+}
+
 function addMessage(role, content, extra = {}) {
   const wrap = document.createElement("div");
   wrap.className = `message ${role}`;
@@ -120,21 +199,8 @@ function addMessage(role, content, extra = {}) {
   } else if (role === "assistant") {
     renderMarkdown(bubble, content);
   } else {
-    // User message: render text + any attached images.
-    const parts = contentToParts(content);
-    for (const part of parts) {
-      if (part.type === "image_url" && part.image_url && part.image_url.url) {
-        const img = document.createElement("img");
-        img.className = "attached-image";
-        img.src = part.image_url.url;
-        img.alt = "attached image";
-        bubble.appendChild(img);
-      } else if (part.type === "text" && part.text) {
-        const span = document.createElement("span");
-        span.textContent = part.text;
-        bubble.appendChild(span);
-      }
-    }
+    // User message: render text + any attached files (thumbnails for images).
+    renderUserContent(bubble, content);
   }
   wrap.appendChild(bubble);
   if (extra.meta) {
@@ -147,6 +213,47 @@ function addMessage(role, content, extra = {}) {
   if (autoScrollEnabled) scrollToBottom();
   updateJumpLatest();
   return { wrap, bubble };
+}
+
+// Attach checkpoint icons to user messages. `state.checkpoints` entries have
+// a `message_index` (index into `state.history`); for each user message we
+// render a small 📌 button above it that restores that checkpoint.
+function renderCheckpointIcons() {
+  const userMessages = [...chatEl.querySelectorAll(".message.user")];
+  for (const wrap of userMessages) {
+    // Remove any existing icon (re-render is idempotent).
+    wrap.querySelectorAll(".ck-icon").forEach((el) => el.remove());
+  }
+  if (!state.checkpoints.length) return;
+  // Map message_index → checkpoint (newest wins if several share an index).
+  const byIndex = new Map();
+  for (const ck of state.checkpoints) {
+    if (ck.message_index != null) byIndex.set(ck.message_index, ck);
+  }
+  // state.history and the DOM messages are in the same order; the i-th user
+  // message in the DOM corresponds to the i-th user message in history.
+  let userIdx = -1;
+  for (const wrap of userMessages) {
+    userIdx += 1;
+    // Find the history index of this user message.
+    let histIdx = -1;
+    let seen = -1;
+    for (let i = 0; i < state.history.length; i++) {
+      if (state.history[i].role === "user") {
+        seen += 1;
+        if (seen === userIdx) { histIdx = i; break; }
+      }
+    }
+    const ck = byIndex.get(histIdx);
+    if (!ck) continue;
+    const btn = document.createElement("button");
+    btn.className = "ck-icon";
+    btn.type = "button";
+    btn.title = `Restore checkpoint: ${ck.label || "Checkpoint"}`;
+    btn.textContent = "📌";
+    btn.addEventListener("click", () => restoreCheckpoint(ck.id));
+    wrap.insertBefore(btn, wrap.firstChild);
+  }
 }
 
 // ---------- Markdown rendering ----------
@@ -283,6 +390,11 @@ function escapeHtml(s) {
     .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
 }
 
+function truncate(s, max) {
+  if (typeof s !== "string") return "";
+  return s.length > max ? s.slice(0, max) + "…" : s;
+}
+
 // ---------- Models ----------
 function capabilityBadges(m) {
   const caps = (m && m.capabilities) || {};
@@ -313,19 +425,15 @@ async function loadModels() {
   }
 }
 
-// The upload button is only useful when the selected model can see images
-// (audio is transcribed server-side, so it works for any model).
+// The upload button works for any model: files are stored server-side and the
+// model decides whether to call a tool to read them (e.g. describe_image).
 function selectedModel() {
   return state.models.find((m) => m.id === modelSel.value) || null;
 }
 
 function updateUploadAvailability() {
-  const m = selectedModel();
-  const vision = !!(m && m.capabilities && m.capabilities.vision);
-  uploadBtn.title = vision
-    ? "Attach an image (sent to the model) or audio (transcribed)"
-    : "Attach audio (transcribed) — this model cannot see images";
-  uploadBtn.classList.toggle("disabled", !vision && !state.attachments.length);
+  uploadBtn.title = "Attach an image or audio file (the model can read it via tools)";
+  uploadBtn.classList.remove("disabled");
 }
 
 // ---------- Contexts ----------
@@ -353,9 +461,14 @@ async function loadContexts() {
 }
 
 // ---------- Chat ----------
-async function sendMessage() {
+// Send a message. When `steer` is true, the message is a clarification sent
+// while the model is already streaming: the current generation is aborted
+// (its partial reply is kept as context) and a new one starts with the
+// clarification appended.
+async function sendMessage(steer = false) {
   const text = inputEl.value.trim();
-  if ((!text && !state.attachments.length) || state.streaming) return;
+  if (!text && !state.attachments.length) return;
+  if (state.streaming && !steer) return;
 
   const model = modelSel.value;
   if (!model) {
@@ -363,12 +476,33 @@ async function sendMessage() {
     return;
   }
 
-  // Build the user message content: text + image parts.
+  // Steering: abort the in-flight generation first. The abort handler stores
+  // the partial reply in `state.pendingPartial`; we wait for the stream to
+  // fully finish, then continue with the clarification appended.
+  if (steer && state.streaming) {
+    state.steering = true;
+    if (state.abortController) state.abortController.abort();
+    if (state.streamDone) await state.streamDone;
+    state.steering = false;
+    // The partial reply becomes part of the conversation so the model can
+    // continue from where it left off.
+    if (state.pendingPartial) {
+      state.history.push({ role: "assistant", content: state.pendingPartial });
+      state.pendingPartial = null;
+    }
+  }
+
+  // Build the user message content: text + file references. Files are stored
+  // server-side; the message only carries a reference the model can use to
+  // call a tool (e.g. describe_image) with the file id.
   const parts = [];
   if (text) parts.push({ type: "text", text });
   for (const att of state.attachments) {
-    if (att.kind === "image" && att.dataUrl) {
-      parts.push({ type: "image_url", image_url: { url: att.dataUrl } });
+    if (att.kind === "image" && att.id) {
+      parts.push({
+        type: "text",
+        text: `[Fichier: ${att.filename} (${att.mime || "image/png"}, id: ${att.id})]`,
+      });
     } else if (att.kind === "audio" && att.text) {
       parts.push({ type: "text", text: `[Transcription of ${att.filename}]:\n${att.text}` });
     }
@@ -390,6 +524,7 @@ async function sendMessage() {
   assistant.bubble.classList.add("typing");
   state.streaming = true;
   state.abortController = new AbortController();
+  state.streamDone = new Promise((resolve) => { state.resolveStreamDone = resolve; });
   setBusy(true);
 
   // Collapsible "thinking" block (inner chain-of-thought). Always created:
@@ -426,6 +561,16 @@ async function sendMessage() {
   let full = "";
   let thinking = "";
   let usage = null;
+  // Tool activity: a small status line shown above the reply while the model
+  // calls tools (e.g. describe_image). Created lazily on the first tool event.
+  let toolStatus = null;
+  const ensureToolStatus = () => {
+    if (toolStatus) return toolStatus;
+    toolStatus = document.createElement("div");
+    toolStatus.className = "tool-status";
+    assistant.wrap.insertBefore(toolStatus, assistant.bubble);
+    return toolStatus;
+  };
 
   // Collapse the thinking block to a small icon once the reply is done.
   const collapseThinking = () => {
@@ -484,6 +629,21 @@ async function sendMessage() {
               if (autoScrollEnabled) scrollToBottom();
               updateJumpLatest();
             }
+          } else if (parsed.type === "tool_call") {
+            // The model wants to run a tool (e.g. describe_image).
+            const el = ensureToolStatus();
+            el.classList.add("running");
+            el.textContent = `🔧 ${parsed.name}…`;
+            if (autoScrollEnabled) scrollToBottom();
+            updateJumpLatest();
+          } else if (parsed.type === "tool_result") {
+            const el = ensureToolStatus();
+            el.classList.remove("running");
+            const icon = parsed.ok ? "✅" : "⚠️";
+            const summary = (parsed.summary || "").trim();
+            el.textContent = `${icon} ${parsed.name}${summary ? ` — ${truncate(summary, 120)}` : ""}`;
+            if (autoScrollEnabled) scrollToBottom();
+            updateJumpLatest();
           } else if (parsed.type === "done") {
             usage = parsed.usage;
             if (parsed.conversation_id) state.conversationId = parsed.conversation_id;
@@ -507,18 +667,31 @@ async function sendMessage() {
     }
     state.history.push({ role: "assistant", content: full });
     refreshTree();
+    // The server auto-creates a checkpoint before each user message; reload
+    // so the 📌 icon appears above the message we just sent.
+    loadCheckpoints();
   } catch (e) {
     assistant.bubble.classList.remove("typing");
     collapseThinking();
     if (e.name === "AbortError") {
-      // User clicked Stop: keep the partial reply visible, mark it as stopped,
-      // and roll back the user message so a retry doesn't duplicate it.
+      if (state.steering) {
+        // Steering: keep the partial reply visible and hand it to the new
+        // generation as context (the steering invocation reads it from
+        // `state.pendingPartial`). Nothing to persist here — the next chat
+        // request persists the full history.
+        state.pendingPartial = full;
+        return;
+      }
+      // User clicked Stop: keep the partial reply visible, persist it (user
+      // message + partial assistant reply) and create a checkpoint so the
+      // model doesn't forget what it was doing.
       renderMarkdown(assistant.bubble, full || "(stopped)");
       const meta = document.createElement("div");
       meta.className = "meta stopped-meta";
-      meta.textContent = "⏹ Stopped — partial response not saved";
+      meta.textContent = "⏹ Stopped — partial response saved";
       assistant.wrap.appendChild(meta);
-      state.history.pop();
+      state.history.push({ role: "assistant", content: full || "(stopped)" });
+      await persistStopped(full);
     } else {
       assistant.bubble.textContent = `Error: ${e.message}`;
       assistant.bubble.classList.add("error-bubble");
@@ -528,16 +701,49 @@ async function sendMessage() {
   } finally {
     state.streaming = false;
     state.abortController = null;
+    state.resolveStreamDone?.();
+    state.streamDone = null;
+    state.resolveStreamDone = null;
     setBusy(false);
+  }
+}
+
+// Persist a stopped/partial reply: save the conversation (user message +
+// partial assistant reply) and create a checkpoint so the user can rewind.
+async function persistStopped(partial) {
+  if (!state.conversationId) return;
+  const folder = encodeURIComponent(state.folder);
+  const conv = encodeURIComponent(state.conversationId);
+  try {
+    await api(`/api/folders/${folder}/conversations/${conv}/messages`, {
+      method: "POST",
+      body: JSON.stringify({ messages: state.history }),
+    });
+    await api(`/api/folders/${folder}/conversations/${conv}/checkpoints`, {
+      method: "POST",
+      body: JSON.stringify({
+        label: "Stopped: " + (partial ? partial.slice(0, 40) : "(empty)"),
+        partial: partial || "",
+      }),
+    });
+    await loadCheckpoints();
+    refreshTree();
+  } catch (e) {
+    console.warn("Failed to persist stopped reply:", e);
   }
 }
 
 function setBusy(busy) {
   // The send button doubles as the Stop button while streaming, so it must
-  // stay clickable (only the input is disabled).
-  inputEl.disabled = busy;
+  // stay clickable. The input stays enabled during streaming so the user can
+  // type a steering message (Enter sends it as a clarification).
   sendBtn.textContent = busy ? "⏹ Stop" : "Send";
   sendBtn.classList.toggle("stop", busy);
+  checkpointsBtn.disabled = busy;
+  checkpointsBtn.classList.toggle("disabled", busy);
+  inputEl.placeholder = busy
+    ? "Type a clarification to steer the model… (Enter)"
+    : "Message Albert… (Enter to send, Shift+Enter for newline)";
 }
 
 // ---------- Attachments (image / audio upload) ----------
@@ -547,10 +753,10 @@ function renderAttachments() {
     const att = state.attachments[i];
     const chip = document.createElement("div");
     chip.className = "attachment-chip";
-    if (att.kind === "image" && att.dataUrl) {
+    if (att.kind === "image" && att.id) {
       const img = document.createElement("img");
-      img.src = att.dataUrl;
       img.alt = att.filename;
+      fileThumbUrl(att.id).then((url) => { if (url) img.src = url; });
       chip.appendChild(img);
     } else {
       const icon = document.createElement("span");
@@ -594,42 +800,38 @@ async function handleFile(file) {
     return;
   }
 
-  if (isImage) {
-    // Read locally and attach as a data URL — no server round-trip needed.
-    const reader = new FileReader();
-    reader.onload = () => {
-      state.attachments.push({
-        kind: "image",
-        dataUrl: reader.result,
-        filename: file.name,
-      });
-      renderAttachments();
-      updateUploadAvailability();
-    };
-    reader.onerror = () => alert("Could not read the image file.");
-    reader.readAsDataURL(file);
-    return;
-  }
-
-  // Audio: upload to the server, which transcribes it with whisper.
+  // Upload to the server, which stores the file and returns its id. The
+  // message will reference the file by id; the model can call a tool to read
+  // it (e.g. describe_image for images).
   const form = new FormData();
   form.append("file", file);
   try {
     const resp = await api("/api/upload", { method: "POST", body: form });
     const data = await resp.json();
-    if (data.kind === "audio" && data.text) {
+    if (data.kind === "image" && data.id) {
+      state.attachments.push({
+        kind: "image",
+        id: data.id,
+        filename: data.filename || file.name,
+        mime: data.mime,
+        size: data.size,
+      });
+      renderAttachments();
+      updateUploadAvailability();
+    } else if (data.kind === "audio" && data.text) {
       state.attachments.push({
         kind: "audio",
+        id: data.id,
         text: data.text,
-        filename: file.name,
+        filename: data.filename || file.name,
       });
       renderAttachments();
       updateUploadAvailability();
     } else {
-      alert("Transcription returned no text.");
+      alert("Upload returned no usable data.");
     }
   } catch (e) {
-    alert(`Transcription failed: ${e.message}`);
+    alert(`Upload failed: ${e.message}`);
   }
 }
 
@@ -754,6 +956,7 @@ async function openConversation(folderName, convId) {
     clearChat();
     for (const m of state.history) addMessage(m.role, m.content);
     highlightActive();
+    loadCheckpoints();
   } catch (e) {
     addMessage("assistant", `Could not load conversation: ${e.message}`, { error: true });
   }
@@ -763,6 +966,7 @@ async function switchFolder(name) {
   state.folder = name;
   state.conversationId = null;
   state.history = [];
+  state.checkpoints = [];
   clearChat();
   localStorage.setItem("folder", name);
   try {
@@ -775,6 +979,7 @@ async function switchFolder(name) {
       state.conversationId = last.id;
       state.history = last.messages || [];
       for (const m of state.history) addMessage(m.role, m.content);
+      loadCheckpoints();
     }
   } catch (e) {
     // Folder may not exist yet (e.g. "default" before first chat): show an
@@ -790,6 +995,7 @@ async function switchFolder(name) {
 function newChat() {
   state.conversationId = null;
   state.history = [];
+  state.checkpoints = [];
   clearChat();
   highlightActive();
   inputEl.focus();
@@ -809,6 +1015,109 @@ async function deleteConversation(folderName, convId) {
     await loadFolders();
   } catch (e) {
     alert(`Failed to delete conversation: ${e.message}`);
+  }
+}
+
+// ---------- Checkpoints ----------
+async function loadCheckpoints() {
+  if (!state.conversationId) {
+    state.checkpoints = [];
+    return;
+  }
+  try {
+    const resp = await api(
+      `/api/folders/${encodeURIComponent(state.folder)}/conversations/${encodeURIComponent(state.conversationId)}/checkpoints`
+    );
+    const data = await resp.json();
+    state.checkpoints = data.data || [];
+    renderCheckpointIcons();
+  } catch (_) {
+    state.checkpoints = [];
+  }
+}
+
+function formatCkTime(ts) {
+  if (!ts) return "";
+  const d = new Date(Number(ts) * 1000);
+  return d.toLocaleString();
+}
+
+function openCheckpointDialog() {
+  if (state.streaming) return;
+  loadCheckpoints().then(renderCheckpointDialog);
+  checkpointDialog.showModal();
+}
+
+function renderCheckpointDialog() {
+  checkpointList.innerHTML = "";
+  if (!state.checkpoints.length) {
+    const empty = document.createElement("div");
+    empty.className = "checkpoint-empty";
+    empty.textContent = "No checkpoints yet. They are created automatically before each message.";
+    checkpointList.appendChild(empty);
+    return;
+  }
+  for (const ck of state.checkpoints) {
+    const item = document.createElement("div");
+    item.className = "checkpoint-item";
+
+    const label = document.createElement("span");
+    label.className = "ck-label";
+    label.textContent = ck.label || "Checkpoint";
+    label.title = ck.label || "";
+
+    const time = document.createElement("span");
+    time.className = "ck-time";
+    time.textContent = formatCkTime(ck.created_at);
+
+    const restore = document.createElement("button");
+    restore.textContent = "↩ Restore";
+    restore.title = "Rewind the conversation to this checkpoint";
+    restore.addEventListener("click", () => restoreCheckpoint(ck.id));
+
+    const del = document.createElement("button");
+    del.className = "danger";
+    del.textContent = "✕";
+    del.title = "Delete this checkpoint";
+    del.addEventListener("click", async () => {
+      try {
+        await api(
+          `/api/folders/${encodeURIComponent(state.folder)}/conversations/${encodeURIComponent(state.conversationId)}/checkpoints/${encodeURIComponent(ck.id)}`,
+          { method: "DELETE" }
+        );
+        await loadCheckpoints();
+        renderCheckpointDialog();
+      } catch (e) {
+        alert(`Failed to delete checkpoint: ${e.message}`);
+      }
+    });
+
+    item.append(label, time, restore, del);
+    checkpointList.appendChild(item);
+  }
+}
+
+async function restoreCheckpoint(ckId) {
+  if (!confirm("Restore this checkpoint? The current conversation state will be replaced.")) return;
+  try {
+    await api(
+      `/api/folders/${encodeURIComponent(state.folder)}/conversations/${encodeURIComponent(state.conversationId)}/checkpoints/${encodeURIComponent(ckId)}`,
+      { method: "POST" }
+    );
+    // Reload the conversation from the server (now restored).
+    const resp = await api(`/api/folders/${encodeURIComponent(state.folder)}`);
+    const folder = await resp.json();
+    const conv = (folder.conversations || []).find((c) => c.id === state.conversationId);
+    if (conv) {
+      state.history = conv.messages || [];
+      clearChat();
+      for (const m of state.history) addMessage(m.role, m.content);
+    }
+    checkpointDialog.close();
+    await loadCheckpoints();
+    refreshTree();
+  } catch (e) {
+    alert(`Failed to restore checkpoint: ${e.message}`);
   }
 }
 
@@ -1008,10 +1317,17 @@ function init() {
   inputEl.addEventListener("keydown", (e) => {
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
-      sendMessage();
+      if (state.streaming) {
+        // While streaming, Enter sends a steering message (clarification).
+        sendMessage(true);
+      } else {
+        sendMessage();
+      }
     }
   });
   inputEl.addEventListener("input", autoResize);
+  checkpointsBtn.addEventListener("click", openCheckpointDialog);
+  $("#checkpoint-cancel").addEventListener("click", () => checkpointDialog.close());
 
   modelSel.addEventListener("change", () => {
     localStorage.setItem("model", modelSel.value);

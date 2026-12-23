@@ -1,14 +1,20 @@
 use std::collections::HashMap;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use futures_util::future::BoxFuture;
+use futures_util::{Stream, StreamExt};
 use tokio::sync::Mutex;
 
 use crate::albert::{
-    AlbertClient, AlbertError, ChatMessage, ChatRequest, ModelCapabilities, ModelEntry,
+    AlbertClient, AlbertError, ChatChunk, ChatMessage, ChatRequest, Content, ModelCapabilities,
+    ModelEntry, ToolCall, Usage,
 };
 use crate::config::Config;
+use crate::files::FileStore;
 use crate::history::Folder;
+use crate::tools::ToolContext;
 
 /// A model known to the pool, with its context window and cooldown state.
 #[derive(Debug, Clone)]
@@ -121,15 +127,20 @@ impl ThinkingAgent {
             messages: vec![
                 ChatMessage {
                     role: "system".to_string(),
-                    content: system.to_string().into(),
+                    content: Some(system.to_string().into()),
+                    tool_calls: None,
+                    tool_call_id: None,
                 },
                 ChatMessage {
                     role: "user".to_string(),
-                    content: user.to_string().into(),
+                    content: Some(user.to_string().into()),
+                    tool_calls: None,
+                    tool_call_id: None,
                 },
             ],
             temperature: Some(0.2),
             max_tokens: Some(max_tokens),
+            tools: None,
             stream: false,
         };
         let completion = self.client.chat(request).await?;
@@ -154,7 +165,7 @@ pub fn estimate_tokens(text: &str) -> u64 {
 pub fn estimate_messages_tokens(messages: &[ChatMessage]) -> u64 {
     messages
         .iter()
-        .map(|m| estimate_tokens(&m.content.as_text()) + 4)
+        .map(|m| estimate_tokens(&m.content_text()) + 4)
         .sum()
 }
 
@@ -184,7 +195,7 @@ pub async fn compact_history(
 
     let transcript: Vec<String> = old
         .iter()
-        .map(|m| format!("{}: {}", m.role, m.content.as_text()))
+        .map(|m| format!("{}: {}", m.role, m.content_text()))
         .collect();
     let transcript = transcript.join("\n");
 
@@ -208,7 +219,11 @@ pub async fn compact_history(
     let mut compacted = Vec::with_capacity(recent.len() + 1);
     compacted.push(ChatMessage {
         role: "system".to_string(),
-        content: format!("Summary of the earlier conversation (keep it in mind):\n{summary}").into(),
+        content: Some(
+            format!("Summary of the earlier conversation (keep it in mind):\n{summary}").into(),
+        ),
+        tool_calls: None,
+        tool_call_id: None,
     });
     compacted.extend_from_slice(recent);
     compacted
@@ -268,7 +283,7 @@ pub async fn summarize_folder(
             let body: Vec<String> = c
                 .messages
                 .iter()
-                .map(|m| format!("{}: {}", m.role, m.content.as_text()))
+                .map(|m| format!("{}: {}", m.role, m.content_text()))
                 .collect();
             format!("--- Conversation {} ---\n{}", c.id, body.join("\n"))
         })
@@ -306,26 +321,265 @@ pub async fn summarize_folder(
     }
 }
 
+/// Accumulate a streamed chat response into its full text and any tool calls.
+///
+/// Tool-call deltas arrive fragmented: `function.arguments` is split across
+/// chunks and must be concatenated per `index` before the JSON can be parsed.
+/// The returned `ToolCall`s have complete `arguments` strings.
+///
+/// `on_delta` / `on_thinking` are invoked for each text / reasoning fragment
+/// as it arrives, so the caller can stream progress to the browser. They are
+/// async (returning a `BoxFuture`) so the caller can await sends to a channel
+/// instead of blocking the runtime thread.
+pub async fn accumulate_stream(
+    mut stream: Pin<Box<dyn Stream<Item = Result<ChatChunk, AlbertError>> + Send>>,
+    on_delta: &mut (dyn FnMut(&str) -> BoxFuture<'static, ()> + Send),
+    on_thinking: &mut (dyn FnMut(&str) -> BoxFuture<'static, ()> + Send),
+) -> Result<(String, Vec<ToolCall>, Option<Usage>), AlbertError> {
+    let mut text = String::new();
+    let mut usage: Option<Usage> = None;
+    // index -> (id, name, accumulated arguments)
+    let mut tool_calls: Vec<(u32, String, String, String)> = Vec::new();
+
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk?;
+        if let Some(u) = &chunk.usage {
+            usage = Some(u.clone());
+        }
+        let Some(choice) = chunk.choices.first() else { continue };
+        if let Some(delta) = &choice.delta {
+            if let Some(content) = &delta.content {
+                text.push_str(content);
+                on_delta(content).await;
+            }
+            if let Some(reasoning) = &delta.reasoning {
+                on_thinking(reasoning).await;
+            }
+            if let Some(deltas) = &delta.tool_calls {
+                for d in deltas {
+                    let idx = d.index.unwrap_or(0);
+                    let id = d.id.clone().unwrap_or_default();
+                    let name = d
+                        .function
+                        .as_ref()
+                        .and_then(|f| f.name.clone())
+                        .unwrap_or_default();
+                    let args = d
+                        .function
+                        .as_ref()
+                        .and_then(|f| f.arguments.clone())
+                        .unwrap_or_default();
+                    match tool_calls.iter_mut().find(|(i, _, _, _)| *i == idx) {
+                        Some((_, acc_id, acc_name, acc_args)) => {
+                            if !id.is_empty() {
+                                *acc_id = id;
+                            }
+                            if !name.is_empty() {
+                                *acc_name = name;
+                            }
+                            acc_args.push_str(&args);
+                        }
+                        None => tool_calls.push((idx, id, name, args)),
+                    }
+                }
+            }
+        }
+    }
+
+    let calls = tool_calls
+        .into_iter()
+        .map(|(_, id, name, arguments)| ToolCall {
+            id,
+            tool_type: "function".to_string(),
+            function: crate::albert::ToolCallFunction { name, arguments },
+        })
+        .collect();
+    Ok((text, calls, usage))
+}
+
+/// Run the agent loop: stream from the model; if it requests tool calls,
+/// execute them and feed the results back, up to `MAX_ITERATIONS` rounds.
+///
+/// The callbacks let the caller stream progress to the browser (SSE events)
+/// without the loop knowing about the transport:
+/// - `on_delta` / `on_thinking`: text / reasoning fragments as they arrive.
+/// - `on_tool_call`: a tool call the model requested (before execution).
+/// - `on_tool_result`: the outcome of a tool execution (name, ok, summary).
+///
+/// All callbacks are async (returning a `BoxFuture`) so the caller can await
+/// channel sends instead of blocking the runtime thread.
+///
+/// Returns the final text answer and the usage reported by the last stream.
+pub async fn run_agent_loop<F1, F2, F3, F4>(
+    state: &AgentState,
+    request: ChatRequest,
+    preferred_model: String,
+    mut on_delta: F1,
+    mut on_thinking: F2,
+    mut on_tool_call: F3,
+    mut on_tool_result: F4,
+) -> Result<(String, Option<Usage>), AlbertError>
+where
+    F1: FnMut(&str) -> BoxFuture<'static, ()> + Send + 'static,
+    F2: FnMut(&str) -> BoxFuture<'static, ()> + Send + 'static,
+    F3: FnMut(&ToolCall) -> BoxFuture<'static, ()> + Send + 'static,
+    F4: FnMut(&str, bool, &str) -> BoxFuture<'static, ()> + Send + 'static,
+{
+    const MAX_ITERATIONS: usize = 8;
+
+    let mut messages = request.messages;
+    let mut loop_request = ChatRequest {
+        model: request.model,
+        messages: Vec::new(),
+        temperature: request.temperature,
+        max_tokens: request.max_tokens,
+        tools: request.tools,
+        stream: request.stream,
+    };
+
+    for _ in 0..MAX_ITERATIONS {
+        // Each round sends the full history so far (including the tool
+        // results of previous rounds).
+        loop_request.messages = messages.clone();
+        let stream =
+            stream_with_failover(state, loop_request.clone(), preferred_model.clone()).await?;
+        let (text, tool_calls, usage) =
+            accumulate_stream(stream, &mut on_delta, &mut on_thinking).await?;
+
+        if tool_calls.is_empty() {
+            return Ok((text, usage));
+        }
+
+        // The assistant message with the tool calls must be fed back so the
+        // model sees what it requested.
+        messages.push(ChatMessage {
+            role: "assistant".to_string(),
+            content: None,
+            tool_calls: Some(tool_calls.clone()),
+            tool_call_id: None,
+        });
+
+        for tc in &tool_calls {
+            on_tool_call(tc).await;
+            let result = state
+                .tools
+                .execute(
+                    &tc.function.name,
+                    parse_arguments(&tc.function.arguments),
+                    ToolContext {
+                        albert: &state.albert,
+                        config: &state.config,
+                        files: &state.files,
+                    },
+                )
+                .await;
+            match &result {
+                Ok(text) => on_tool_result(&tc.function.name, true, text).await,
+                Err(e) => on_tool_result(&tc.function.name, false, e).await,
+            }
+            messages.push(ChatMessage {
+                role: "tool".to_string(),
+                content: Some(Content::Text(result.unwrap_or_else(|e| e))),
+                tool_calls: None,
+                tool_call_id: Some(tc.id.clone()),
+            });
+        }
+    }
+
+    Err(AlbertError::Transport(
+        "max tool iterations reached".to_string(),
+    ))
+}
+
+/// Parse a tool-call `arguments` string (JSON) into a value. Malformed JSON
+/// yields an empty object so the handler reports a missing-argument error.
+fn parse_arguments(arguments: &str) -> serde_json::Value {
+    serde_json::from_str(arguments).unwrap_or_else(|_| serde_json::Value::Object(Default::default()))
+}
+
+/// Open a stream to the requested model, falling back to other models in the
+/// pool when the requested one is rate-limited (429) or busy (503).
+///
+/// The requested model is tried first; on failure it is put in cooldown and
+/// the next available model from the pool is tried, up to `max_attempts`.
+pub async fn stream_with_failover(
+    state: &AgentState,
+    request: ChatRequest,
+    preferred: String,
+) -> Result<Pin<Box<dyn Stream<Item = Result<ChatChunk, AlbertError>> + Send>>, AlbertError> {
+    const MAX_ATTEMPTS: usize = 3;
+
+    let mut attempts = 0;
+    let mut last_err: Option<AlbertError> = None;
+
+    // Try the preferred model first.
+    let mut candidates = vec![preferred.clone()];
+    // Then whatever else the pool offers (round-robin, skipping cooldowns).
+    for _ in 0..MAX_ATTEMPTS {
+        if let Some(m) = state.pool.next_available().await
+            && !candidates.contains(&m)
+        {
+            candidates.push(m);
+        }
+    }
+
+    for model in candidates {
+        if attempts >= MAX_ATTEMPTS {
+            break;
+        }
+        attempts += 1;
+        let mut req = request.clone();
+        req.model = model.clone();
+        match state.albert.chat_stream(req).await {
+            Ok(stream) => {
+                if model != preferred {
+                    tracing::info!("failover: using model '{model}' instead of '{preferred}'");
+                }
+                return Ok(stream);
+            }
+            Err(e) => {
+                tracing::warn!("model '{model}' failed: {e}");
+                let is_transient = matches!(e, AlbertError::RateLimited | AlbertError::Busy);
+                last_err = Some(e);
+                if is_transient {
+                    state.pool.mark_cooldown(&model).await;
+                }
+            }
+        }
+    }
+
+    Err(last_err.unwrap_or(AlbertError::Transport("no model available".to_string())))
+}
+
 /// Shared state for the multi-agent orchestration.
 #[derive(Clone)]
 pub struct AgentState {
     pub pool: Arc<ModelPool>,
     pub thinking: ThinkingAgent,
     pub config: Arc<Config>,
+    /// The Albert API client (used by tool handlers to call other models).
+    pub albert: AlbertClient,
     /// Cache of model metadata (id -> max context length).
     pub model_info: Arc<Mutex<HashMap<String, u64>>>,
     /// Probed capabilities per model id (vision, audio, tools).
     pub capabilities: Arc<Mutex<HashMap<String, ModelCapabilities>>>,
+    /// Registered tools available to the agent loop.
+    pub tools: Arc<crate::tools::ToolRegistry>,
+    /// Store of uploaded files (referenced by tools like `describe_image`).
+    pub files: Arc<FileStore>,
 }
 
 impl AgentState {
     pub fn new(config: Arc<Config>, albert: AlbertClient) -> Self {
         AgentState {
             pool: Arc::new(ModelPool::new()),
-            thinking: ThinkingAgent::new(albert, config.thinking_model.clone()),
+            thinking: ThinkingAgent::new(albert.clone(), config.thinking_model.clone()),
             config,
+            albert,
             model_info: Arc::new(Mutex::new(HashMap::new())),
             capabilities: Arc::new(Mutex::new(HashMap::new())),
+            tools: Arc::new(crate::tools::ToolRegistry::new()),
+            files: Arc::new(FileStore::new("uploads")),
         }
     }
 
@@ -372,7 +626,9 @@ mod tests {
     fn msg(role: &str, content: &str) -> ChatMessage {
         ChatMessage {
             role: role.to_string(),
-            content: content.to_string().into(),
+            content: Some(content.to_string().into()),
+            tool_calls: None,
+            tool_call_id: None,
         }
     }
 
@@ -470,6 +726,7 @@ mod tests {
                 access_token: String::new(),
                 models: vec![],
                 thinking_model: "test".into(),
+                vision_model: "test".into(),
                 max_context_ratio: 0.8,
             }),
             model: "test".into(),
@@ -497,6 +754,7 @@ mod tests {
                 access_token: String::new(),
                 models: vec![],
                 thinking_model: "test".into(),
+                vision_model: "test".into(),
                 max_context_ratio: 0.8,
             }),
             model: "test".into(),
@@ -525,6 +783,7 @@ mod tests {
                 access_token: String::new(),
                 models: vec![],
                 thinking_model: "test".into(),
+                vision_model: "test".into(),
                 max_context_ratio: 0.8,
             }),
             model: "test".into(),
@@ -550,6 +809,7 @@ mod tests {
                 access_token: String::new(),
                 models: vec![],
                 thinking_model: "test".into(),
+                vision_model: "test".into(),
                 max_context_ratio: 0.8,
             }),
             model: "test".into(),

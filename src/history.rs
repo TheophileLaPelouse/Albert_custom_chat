@@ -23,6 +23,11 @@ pub struct Checkpoint {
     /// taken before a message.
     #[serde(default)]
     pub partial: String,
+    /// Index of the user message this checkpoint is attached to (the message
+    /// the checkpoint lets you rewind *before*). `None` for checkpoints not
+    /// tied to a specific message (e.g. "stopped" checkpoints).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_index: Option<usize>,
 }
 
 /// A single conversation within a folder.
@@ -117,6 +122,81 @@ impl Folder {
         {
             c.messages.push(message);
             true
+        } else {
+            false
+        }
+    }
+
+    /// Add a checkpoint to a conversation (newest first). Returns `None`
+    /// when the conversation does not exist.
+    pub fn add_checkpoint(
+        &mut self,
+        conversation_id: &str,
+        label: String,
+        partial: String,
+        message_index: Option<usize>,
+    ) -> Option<Checkpoint> {
+        let c = self.conversations.iter_mut().find(|c| c.id == conversation_id)?;
+        let next = c
+            .checkpoints
+            .iter()
+            .filter_map(|ck| ck.id.strip_prefix("ck").and_then(|s| s.parse::<u64>().ok()))
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let checkpoint = Checkpoint {
+            id: format!("ck{next}"),
+            label,
+            created_at: format!(
+                "{}",
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0)
+            ),
+            messages: c.messages.clone(),
+            partial,
+            message_index,
+        };
+        c.checkpoints.insert(0, checkpoint.clone());
+        Some(checkpoint)
+    }
+
+    /// Remove a checkpoint from a conversation. Returns `false` when the
+    /// conversation or checkpoint does not exist.
+    pub fn remove_checkpoint(&mut self, conversation_id: &str, checkpoint_id: &str) -> bool {
+        if let Some(c) = self
+            .conversations
+            .iter_mut()
+            .find(|c| c.id == conversation_id)
+        {
+            let before = c.checkpoints.len();
+            c.checkpoints.retain(|ck| ck.id != checkpoint_id);
+            c.checkpoints.len() != before
+        } else {
+            false
+        }
+    }
+
+    /// Restore a conversation to a checkpoint: replace its messages with the
+    /// checkpoint's snapshot. Returns `false` when the conversation or
+    /// checkpoint does not exist.
+    pub fn restore_checkpoint(
+        &mut self,
+        conversation_id: &str,
+        checkpoint_id: &str,
+    ) -> bool {
+        if let Some(c) = self
+            .conversations
+            .iter_mut()
+            .find(|c| c.id == conversation_id)
+        {
+            if let Some(ck) = c.checkpoints.iter().find(|ck| ck.id == checkpoint_id) {
+                c.messages = ck.messages.clone();
+                true
+            } else {
+                false
+            }
         } else {
             false
         }
@@ -290,6 +370,57 @@ impl HistoryStore {
         self.save_unlocked(&folder)
     }
 
+    /// Add a checkpoint to a conversation, persisting the change. Returns
+    /// `None` when the conversation does not exist.
+    pub fn add_checkpoint(
+        &self,
+        folder_name: &str,
+        conversation_id: &str,
+        label: String,
+        partial: String,
+        message_index: Option<usize>,
+    ) -> Result<Option<Checkpoint>, HistoryError> {
+        let _guard = self.lock_guard()?;
+        let mut folder = self.get_unlocked(folder_name)?;
+        let ck = folder.add_checkpoint(conversation_id, label, partial, message_index);
+        if ck.is_some() {
+            self.save_unlocked(&folder)?;
+        }
+        Ok(ck)
+    }
+
+    /// Remove a checkpoint from a conversation, persisting the change.
+    pub fn remove_checkpoint(
+        &self,
+        folder_name: &str,
+        conversation_id: &str,
+        checkpoint_id: &str,
+    ) -> Result<bool, HistoryError> {
+        let _guard = self.lock_guard()?;
+        let mut folder = self.get_unlocked(folder_name)?;
+        let ok = folder.remove_checkpoint(conversation_id, checkpoint_id);
+        if ok {
+            self.save_unlocked(&folder)?;
+        }
+        Ok(ok)
+    }
+
+    /// Restore a conversation to a checkpoint, persisting the change.
+    pub fn restore_checkpoint(
+        &self,
+        folder_name: &str,
+        conversation_id: &str,
+        checkpoint_id: &str,
+    ) -> Result<bool, HistoryError> {
+        let _guard = self.lock_guard()?;
+        let mut folder = self.get_unlocked(folder_name)?;
+        let ok = folder.restore_checkpoint(conversation_id, checkpoint_id);
+        if ok {
+            self.save_unlocked(&folder)?;
+        }
+        Ok(ok)
+    }
+
     /// Delete a conversation from a folder, persisting the change. Returns
     /// `false` when the folder or conversation does not exist.
     pub fn delete_conversation(
@@ -354,7 +485,9 @@ mod tests {
     fn msg(role: &str, content: &str) -> ChatMessage {
         ChatMessage {
             role: role.to_string(),
-            content: content.to_string().into(),
+            content: Some(content.to_string().into()),
+            tool_calls: None,
+            tool_call_id: None,
         }
     }
 
@@ -414,7 +547,7 @@ mod tests {
         let reloaded = store.get("work").unwrap();
         let conv = reloaded.conversation(&conv_id).unwrap();
         assert_eq!(conv.messages.len(), 2);
-        assert_eq!(conv.messages[1].content.as_text(), "hi");
+        assert_eq!(conv.messages[1].content_text(), "hi");
     }
 
     #[test]
@@ -479,5 +612,62 @@ mod tests {
         let reloaded = store.get("work").unwrap();
         assert_eq!(reloaded.summary.text, "A summary");
         assert_eq!(reloaded.summary.up_to_conversation.as_deref(), Some(conv_id.as_str()));
+    }
+
+    #[test]
+    fn checkpoint_add_restore_delete_roundtrip() {
+        let (store, _dir) = temp_store();
+        let mut folder = store.create("work").unwrap();
+        let conv = folder.add_conversation(vec![msg("user", "hello")]);
+        let conv_id = conv.id.clone();
+        store.save(&folder).unwrap();
+
+        // Add a checkpoint.
+        let ck = store
+            .add_checkpoint("work", &conv_id, "Before: hello".into(), String::new(), None)
+            .unwrap()
+            .expect("checkpoint created");
+        assert_eq!(ck.id, "ck1");
+        assert_eq!(ck.label, "Before: hello");
+        assert_eq!(ck.messages.len(), 1);
+
+        // Add a second checkpoint — ids are monotonic.
+        let ck2 = store
+            .add_checkpoint("work", &conv_id, "Before: second".into(), "partial".into(), None)
+            .unwrap()
+            .expect("checkpoint created");
+        assert_eq!(ck2.id, "ck2");
+        assert_eq!(ck2.partial, "partial");
+
+        // Newest first.
+        let reloaded = store.get("work").unwrap();
+        let conv = reloaded.conversation(&conv_id).unwrap();
+        assert_eq!(conv.checkpoints.len(), 2);
+        assert_eq!(conv.checkpoints[0].id, "ck2");
+        assert_eq!(conv.checkpoints[1].id, "ck1");
+
+        // Restore to the first checkpoint.
+        assert!(store
+            .restore_checkpoint("work", &conv_id, "ck1")
+            .unwrap());
+        let reloaded = store.get("work").unwrap();
+        let conv = reloaded.conversation(&conv_id).unwrap();
+        assert_eq!(conv.messages.len(), 1);
+        assert_eq!(conv.messages[0].content_text(), "hello");
+
+        // Delete a checkpoint.
+        assert!(store.remove_checkpoint("work", &conv_id, "ck2").unwrap());
+        let reloaded = store.get("work").unwrap();
+        let conv = reloaded.conversation(&conv_id).unwrap();
+        assert_eq!(conv.checkpoints.len(), 1);
+        assert_eq!(conv.checkpoints[0].id, "ck1");
+
+        // Missing conversation / checkpoint → false.
+        assert!(!store
+            .add_checkpoint("work", "nope", "x".into(), String::new(), None)
+            .unwrap()
+            .is_some());
+        assert!(!store.remove_checkpoint("work", &conv_id, "nope").unwrap());
+        assert!(!store.restore_checkpoint("work", &conv_id, "nope").unwrap());
     }
 }

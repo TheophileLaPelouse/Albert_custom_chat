@@ -1,6 +1,4 @@
-use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
@@ -8,16 +6,20 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
-use futures_util::{Stream, StreamExt};
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::ReceiverStream;
 
 use crate::agents::{
-    AgentState, compact_history, draft_plan, estimate_messages_tokens, summarize_folder,
+    AgentState, compact_history, draft_plan, estimate_messages_tokens, run_agent_loop,
+    summarize_folder,
 };
-use crate::albert::{AlbertClient, AlbertError, ChatChunk, ChatMessage, ChatRequest};
+use crate::albert::{AlbertClient, AlbertError, ChatMessage, ChatRequest};
 use crate::config::Config;
 use crate::context::{Context, ContextError, ContextStore};
+use crate::files::{FileError, FileStore};
 use crate::history::{HistoryError, HistoryStore};
 use crate::prompt::build_messages;
 use crate::search::SearchClient;
@@ -31,6 +33,8 @@ pub struct AppState {
     pub search: SearchClient,
     pub contexts: ContextStore,
     pub history: HistoryStore,
+    /// Store of uploaded files (images, audio, ...) referenced by tools.
+    pub files: FileStore,
 }
 
 /// Build the full router.
@@ -52,8 +56,21 @@ pub fn router(state: AppState) -> Router {
             "/api/folders/{name}/conversations/{id}",
             delete(delete_conversation),
         )
+        .route(
+            "/api/folders/{name}/conversations/{id}/messages",
+            post(set_messages),
+        )
+        .route(
+            "/api/folders/{name}/conversations/{id}/checkpoints",
+            get(list_checkpoints).post(add_checkpoint),
+        )
+        .route(
+            "/api/folders/{name}/conversations/{id}/checkpoints/{ckid}",
+            delete(delete_checkpoint).post(restore_checkpoint),
+        )
         .route("/api/tree", get(get_tree))
         .route("/api/upload", post(upload))
+        .route("/uploads/{id}", get(get_upload))
         .fallback_service(
             tower_http::services::ServeDir::new("static")
                 .fallback(tower_http::services::ServeFile::new("static/index.html")),
@@ -95,6 +112,10 @@ enum SseEvent {
     Delta { content: String },
     /// A chain-of-thought delta from the model (inner thinking).
     Thinking { content: String },
+    /// The model requested a tool execution (before it runs).
+    ToolCall { name: String, arguments: String },
+    /// The outcome of a tool execution.
+    ToolResult { name: String, ok: bool, summary: String },
     /// The final usage summary, plus the conversation id (set on the first
     /// message of a new conversation).
     Done {
@@ -224,6 +245,39 @@ async fn chat(
         }
     };
 
+    // Auto-checkpoint: before each message, snapshot the conversation state so
+    // the user can rewind to it later. The checkpoint is attached to the last
+    // user message (the one being answered) so the UI can show a small icon
+    // above it. The label is the first words of that message.
+    let checkpoint_label = body
+        .messages
+        .iter()
+        .rev()
+        .find(|m| m.role == "user")
+        .map(|m| {
+            let text = m.content_text();
+            let first_line = text.lines().next().unwrap_or("").trim();
+            if first_line.is_empty() {
+                "Checkpoint".to_string()
+            } else {
+                format!("Before: {}", truncate(first_line, 40))
+            }
+        })
+        .unwrap_or_else(|| "Checkpoint".to_string());
+    let checkpoint_index = body
+        .messages
+        .iter()
+        .rposition(|m| m.role == "user");
+    if let Err(e) = state.history.add_checkpoint(
+        &folder_name,
+        &conversation_id,
+        checkpoint_label,
+        String::new(),
+        checkpoint_index,
+    ) {
+        tracing::warn!("failed to auto-checkpoint before message: {e}");
+    }
+
     // Optional web search on the last user message.
     let search_results = if body.web_search {
         let query = body
@@ -231,7 +285,7 @@ async fn chat(
             .iter()
             .rev()
             .find(|m| m.role == "user")
-            .map(|m| m.content.as_text())
+            .map(|m| m.content_text())
             .unwrap_or_default();
         match state.search.search(&query, 5).await {
             Ok(results) => results,
@@ -257,7 +311,7 @@ async fn chat(
             .iter()
             .rev()
             .find(|m| m.role == "user")
-            .map(|m| m.content.as_text())
+            .map(|m| m.content_text())
             .unwrap_or_default();
         match draft_plan(&state.agents.thinking, &user_message, context.as_deref()).await {
             Some(plan) => {
@@ -280,6 +334,10 @@ async fn chat(
         plan.as_deref(),
         folder_summary.as_deref(),
     );
+
+    // The channel is created before the agent loop so tool events (and any
+    // other pre-loop activity) can be streamed to the browser.
+    let (tx, rx) = mpsc::channel::<SseEvent>(128);
 
     // Compact history if it exceeds the model's context budget.
     let max_context = state.agents.max_context(&body.model).await;
@@ -306,144 +364,109 @@ async fn chat(
         temperature: body.temperature,
         max_tokens: body.max_tokens,
         stream: true,
+        tools: Some(state.agents.tools.declarations()),
     };
 
-    let stream = match stream_with_failover(&state, request, body.model).await {
-        Ok(stream) => stream,
-        Err(e) => return err_response(status_for_albert_error(&e), e.to_string()),
-    };
-
-    // Accumulate the assistant reply so it can be persisted to the
-    // conversation when the stream finishes.
-    let full_text: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
-    let stream_failed: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
+    // The agent loop runs in a spawned task and pushes SSE events through a
+    // channel; the receiver is served to the browser as a stream. The loop
+    // streams text/thinking deltas, executes any tool calls the model
+    // requests (feeding the results back), and finally returns the answer.
+    let loop_state = state.agents.clone();
+    let loop_request = request.clone();
+    let loop_model = body.model.clone();
     let persist_state = state.clone();
     let persist_folder = folder_name.clone();
     let persist_conv = conversation_id.clone();
 
-    let full_text_for_map = full_text.clone();
-    let stream_failed_for_map = stream_failed.clone();
-    let sse_stream = stream.map(move |chunk| -> Result<Event, axum::Error> {
-        match chunk {
-            Ok(chunk) => {
-                let delta = chunk.choices.first().and_then(|c| c.delta.as_ref());
-                let content = delta.and_then(|d| d.content.clone()).unwrap_or_default();
-                let reasoning = delta.and_then(|d| d.reasoning.clone()).unwrap_or_default();
-                if !content.is_empty() {
-                    if let Ok(mut acc) = full_text_for_map.lock() {
-                        acc.push_str(&content);
-                    }
-                    Ok(Event::default()
-                        .json_data(SseEvent::Delta { content })
-                        .unwrap())
-                } else if !reasoning.is_empty() {
-                    Ok(Event::default()
-                        .json_data(SseEvent::Thinking { content: reasoning })
-                        .unwrap())
-                } else if let Some(usage) = chunk.usage {
-                    Ok(Event::default()
-                        .json_data(SseEvent::Done {
-                            usage: Some(UsageDto {
-                                prompt_tokens: usage.prompt_tokens,
-                                completion_tokens: usage.completion_tokens,
-                                total_tokens: usage.total_tokens,
-                                cost: usage.cost,
-                            }),
-                            conversation_id: Some(conversation_id.clone()),
-                        })
-                        .unwrap())
-                } else {
-                    // Skip empty chunks (e.g. role-only deltas).
-                    Ok(Event::default().data(""))
+    tokio::spawn(async move {
+        let tx_delta = tx.clone();
+        let tx_thinking = tx.clone();
+        let tx_call = tx.clone();
+        let tx_result = tx.clone();
+
+        let result = run_agent_loop(
+            &loop_state,
+            loop_request,
+            loop_model,
+            move |delta| {
+                let tx = tx_delta.clone();
+                let content = delta.to_string();
+                Box::pin(async move {
+                    let _ = tx.send(SseEvent::Delta { content }).await;
+                })
+            },
+            move |thinking| {
+                let tx = tx_thinking.clone();
+                let content = thinking.to_string();
+                Box::pin(async move {
+                    let _ = tx.send(SseEvent::Thinking { content }).await;
+                })
+            },
+            move |call| {
+                let tx = tx_call.clone();
+                let name = call.function.name.clone();
+                let arguments = call.function.arguments.clone();
+                Box::pin(async move {
+                    let _ = tx.send(SseEvent::ToolCall { name, arguments }).await;
+                })
+            },
+            move |name, ok, summary| {
+                let tx = tx_result.clone();
+                let name = name.to_string();
+                let summary = summary.to_string();
+                Box::pin(async move {
+                    let _ = tx.send(SseEvent::ToolResult { name, ok, summary }).await;
+                })
+            },
+        )
+        .await;
+
+        match result {
+            Ok((text, usage)) => {
+                // Persist the assistant reply once the loop finishes.
+                if !text.is_empty()
+                    && let Err(e) = persist_state.history.append_message(
+                        &persist_folder,
+                        &persist_conv,
+                        ChatMessage {
+                            role: "assistant".to_string(),
+                            content: Some(text.into()),
+                            tool_calls: None,
+                            tool_call_id: None,
+                        },
+                    )
+                {
+                    tracing::warn!("failed to persist assistant reply: {e}");
                 }
+                let _ = tx
+                    .send(SseEvent::Done {
+                        usage: usage.map(|u| UsageDto {
+                            prompt_tokens: u.prompt_tokens,
+                            completion_tokens: u.completion_tokens,
+                            total_tokens: u.total_tokens,
+                            cost: u.cost,
+                        }),
+                        conversation_id: Some(persist_conv),
+                    })
+                    .await;
             }
             Err(e) => {
-                stream_failed_for_map.store(true, Ordering::SeqCst);
-                Ok(Event::default()
-                    .json_data(SseEvent::Error {
+                let _ = tx
+                    .send(SseEvent::Error {
                         message: e.to_string(),
                     })
-                    .unwrap())
+                    .await;
             }
         }
     });
 
-    // Persist the assistant reply once the stream ends (unless it failed).
-    let sse_stream = sse_stream.chain(futures_util::stream::once(async move {
-        let text = full_text.lock().map(|t| t.clone()).unwrap_or_default();
-        if !stream_failed.load(Ordering::SeqCst)
-            && !text.is_empty()
-            && let Err(e) = persist_state.history.append_message(
-                &persist_folder,
-                &persist_conv,
-                ChatMessage {
-                    role: "assistant".to_string(),
-                    content: text.into(),
-                },
-            )
-        {
-            tracing::warn!("failed to persist assistant reply: {e}");
-        }
-        Ok::<Event, axum::Error>(Event::default().data(""))
-    }));
+    let sse_stream = ReceiverStream::new(rx).map(|event| {
+        Ok::<Event, axum::Error>(Event::default().json_data(event).unwrap())
+    });
 
     Sse::new(sse_stream)
         .keep_alive(KeepAlive::default())
         .into_response()
-}
-
-/// Open a stream to the requested model, falling back to other models in the
-/// pool when the requested one is rate-limited (429) or busy (503).
-///
-/// The requested model is tried first; on failure it is put in cooldown and
-/// the next available model from the pool is tried, up to `max_attempts`.
-async fn stream_with_failover(
-    state: &AppState,
-    request: ChatRequest,
-    preferred: String,
-) -> Result<Pin<Box<dyn Stream<Item = Result<ChatChunk, AlbertError>> + Send>>, AlbertError> {
-    const MAX_ATTEMPTS: usize = 3;
-
-    let mut attempts = 0;
-    let mut last_err: Option<AlbertError> = None;
-
-    // Try the preferred model first.
-    let mut candidates = vec![preferred.clone()];
-    // Then whatever else the pool offers (round-robin, skipping cooldowns).
-    for _ in 0..MAX_ATTEMPTS {
-        if let Some(m) = state.agents.pool.next_available().await
-            && !candidates.contains(&m)
-        {
-            candidates.push(m);
-        }
-    }
-
-    for model in candidates {
-        if attempts >= MAX_ATTEMPTS {
-            break;
-        }
-        attempts += 1;
-        let mut req = request.clone();
-        req.model = model.clone();
-        match state.albert.chat_stream(req).await {
-            Ok(stream) => {
-                if model != preferred {
-                    tracing::info!("failover: using model '{model}' instead of '{preferred}'");
-                }
-                return Ok(stream);
-            }
-            Err(e) => {
-                tracing::warn!("model '{model}' failed: {e}");
-                let is_transient = matches!(e, AlbertError::RateLimited | AlbertError::Busy);
-                last_err = Some(e);
-                if is_transient {
-                    state.agents.pool.mark_cooldown(&model).await;
-                }
-            }
-        }
-    }
-
-    Err(last_err.unwrap_or(AlbertError::Transport("no model available".to_string())))
 }
 
 /// `GET /api/models` — list models available on the Albert API, with their
@@ -479,13 +502,18 @@ async fn models(State(state): State<AppState>, headers: HeaderMap) -> Response {
 
 /// `POST /api/upload` — accept a file upload (image or audio).
 ///
-/// - **Image** (png/jpg/jpeg/webp/gif): returned as a base64 `data:` URI so
-///   the frontend can attach it to a chat message as an `image_url` part.
-/// - **Audio** (mp3/wav/m4a/ogg): transcribed with the whisper router and the
-///   transcription text is returned, so the frontend can inject it as a
-///   message.
+/// The file is **stored** on the server (`FileStore`) and its id is returned.
+/// The frontend then references it in the chat message as
+/// `[Fichier: <filename> (<mime>, id: <id>)]`; the model decides whether to
+/// call a tool (e.g. `describe_image`) with that id.
 ///
-/// The response is `{ "kind": "image"|"audio", "data_url"?, "text"?, "filename" }`.
+/// - **Image** (png/jpg/jpeg/webp/gif): stored; the response carries the id
+///   so the UI can show a thumbnail via `GET /uploads/{id}`.
+/// - **Audio** (mp3/wav/m4a/ogg/flac): stored AND transcribed with the
+///   whisper router; the transcription text is returned so the frontend can
+///   inject it as a message.
+///
+/// The response is `{ "kind": "image"|"audio", "id", "filename", "mime", "size", "text"? }`.
 async fn upload(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -524,65 +552,111 @@ async fn upload(
         .unwrap_or_default()
         .to_lowercase();
 
-    // Image: return a data URL.
+    // Resolve the MIME type from the extension when the client didn't send one.
+    let mime = if mime.is_empty() {
+        match ext.as_str() {
+            "png" => "image/png",
+            "jpg" | "jpeg" => "image/jpeg",
+            "webp" => "image/webp",
+            "gif" => "image/gif",
+            "mp3" => "audio/mpeg",
+            "wav" => "audio/wav",
+            "m4a" => "audio/mp4",
+            "ogg" => "audio/ogg",
+            "flac" => "audio/flac",
+            _ => "application/octet-stream",
+        }
+        .to_string()
+    } else {
+        mime
+    };
+
+    // Store the file first (both images and audio are persisted so tools can
+    // read them later).
+    let stored = match state.files.save(bytes, &filename, &mime) {
+        Ok(f) => f,
+        Err(e) => return err_response(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+
     let image_exts = ["png", "jpg", "jpeg", "webp", "gif"];
     if image_exts.contains(&ext.as_str()) {
-        let mime = if mime.is_empty() {
-            match ext.as_str() {
-                "png" => "image/png",
-                "jpg" | "jpeg" => "image/jpeg",
-                "webp" => "image/webp",
-                "gif" => "image/gif",
-                _ => "application/octet-stream",
-            }
-            .to_string()
-        } else {
-            mime
-        };
-        let data_url = crate::albert::ImageUrl::from_bytes(bytes, &mime).url;
         return Json(json!({
             "kind": "image",
-            "data_url": data_url,
-            "filename": filename,
+            "id": stored.id,
+            "filename": stored.filename,
+            "mime": stored.mime,
+            "size": stored.size,
         }))
         .into_response();
     }
 
-    // Audio: transcribe with the whisper router.
+    // Audio: transcribe with the whisper router (the stored file is kept so a
+    // future tool could re-transcribe or process it).
     let audio_exts = ["mp3", "wav", "m4a", "ogg", "flac"];
     if audio_exts.contains(&ext.as_str()) {
-        let mime = if mime.is_empty() {
-            match ext.as_str() {
-                "mp3" => "audio/mpeg",
-                "wav" => "audio/wav",
-                "m4a" => "audio/mp4",
-                "ogg" => "audio/ogg",
-                "flac" => "audio/flac",
-                _ => "application/octet-stream",
-            }
-            .to_string()
-        } else {
-            mime
-        };
         match state
             .albert
-            .transcribe_audio(bytes, &filename, &mime, "whisper-large-v3")
+            .transcribe_audio(
+                state.files.read(&stored.id).unwrap_or_default(),
+                &stored.filename,
+                &stored.mime,
+                "whisper-large-v3",
+            )
             .await
         {
             Ok(t) => Json(json!({
                 "kind": "audio",
+                "id": stored.id,
+                "filename": stored.filename,
+                "mime": stored.mime,
+                "size": stored.size,
                 "text": t.text,
-                "filename": filename,
             }))
             .into_response(),
             Err(e) => err_response(status_for_albert_error(&e), e.to_string()),
         }
     } else {
+        // Unsupported type: clean up the stored file.
+        let _ = state.files.delete(&stored.id);
         err_response(
             StatusCode::BAD_REQUEST,
             format!("unsupported file type: .{ext} (supported: images png/jpg/webp/gif, audio mp3/wav/m4a/ogg/flac)"),
         )
     }
+}
+
+/// `GET /uploads/{id}` — serve a stored file's bytes with its MIME type.
+///
+/// Used by the frontend to show thumbnails of attached images. The id is a
+/// server-generated UUID, so the path is not guessable by other users.
+async fn get_upload(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(resp) = check_access(&state, &headers) {
+        return resp;
+    }
+    let meta = match state.files.get(&id) {
+        Ok(m) => m,
+        Err(FileError::NotFound(_)) => {
+            return err_response(StatusCode::NOT_FOUND, "file not found".to_string())
+        }
+        Err(e) => return err_response(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    let bytes = match state.files.read(&id) {
+        Ok(b) => b,
+        Err(e) => return err_response(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, meta.mime),
+            (header::CACHE_CONTROL, "private, max-age=3600".to_string()),
+        ],
+        bytes,
+    )
+        .into_response()
 }
 
 /// `GET /api/contexts` — list all contexts.
@@ -722,6 +796,129 @@ async fn delete_conversation(
     }
 }
 
+/// `POST /api/folders/{name}/conversations/{id}/messages` — replace the
+/// messages of a conversation (used to persist a stopped/partial reply).
+async fn set_messages(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((name, id)): Path<(String, String)>,
+    Json(body): Json<serde_json::Value>,
+) -> Response {
+    if let Err(resp) = check_access(&state, &headers) {
+        return resp;
+    }
+    let messages: Vec<ChatMessage> = match serde_json::from_value(body.get("messages").cloned().unwrap_or(serde_json::Value::Null)) {
+        Ok(m) => m,
+        Err(e) => return err_response(StatusCode::BAD_REQUEST, format!("invalid messages: {e}")),
+    };
+    match state.history.set_conversation_messages(&name, &id, messages) {
+        Ok(true) => StatusCode::OK.into_response(),
+        Ok(false) => err_response(
+            StatusCode::NOT_FOUND,
+            format!("conversation '{id}' not found in folder '{name}'"),
+        ),
+        Err(e) => err_response(status_for_history_error(&e), e.to_string()),
+    }
+}
+
+/// `GET /api/folders/{name}/conversations/{id}/checkpoints` — list the
+/// checkpoints of a conversation (newest first).
+async fn list_checkpoints(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((name, id)): Path<(String, String)>,
+) -> Response {
+    if let Err(resp) = check_access(&state, &headers) {
+        return resp;
+    }
+    match state.history.get(&name) {
+        Ok(folder) => match folder.conversation(&id) {
+            Some(conv) => Json(json!({ "data": conv.checkpoints })).into_response(),
+            None => err_response(
+                StatusCode::NOT_FOUND,
+                format!("conversation '{id}' not found in folder '{name}'"),
+            ),
+        },
+        Err(e) => err_response(status_for_history_error(&e), e.to_string()),
+    }
+}
+
+/// `POST /api/folders/{name}/conversations/{id}/checkpoints` — create a
+/// checkpoint of the conversation's current state.
+async fn add_checkpoint(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((name, id)): Path<(String, String)>,
+    Json(body): Json<serde_json::Value>,
+) -> Response {
+    if let Err(resp) = check_access(&state, &headers) {
+        return resp;
+    }
+    let label = body
+        .get("label")
+        .and_then(|l| l.as_str())
+        .unwrap_or("Checkpoint")
+        .to_string();
+    let partial = body
+        .get("partial")
+        .and_then(|p| p.as_str())
+        .unwrap_or_default()
+        .to_string();
+    let message_index = body
+        .get("message_index")
+        .and_then(|m| m.as_u64())
+        .map(|i| i as usize);
+    match state.history.add_checkpoint(&name, &id, label, partial, message_index) {
+        Ok(Some(ck)) => (StatusCode::CREATED, Json(ck)).into_response(),
+        Ok(None) => err_response(
+            StatusCode::NOT_FOUND,
+            format!("conversation '{id}' not found in folder '{name}'"),
+        ),
+        Err(e) => err_response(status_for_history_error(&e), e.to_string()),
+    }
+}
+
+/// `DELETE /api/folders/{name}/conversations/{id}/checkpoints/{ckid}` —
+/// delete a checkpoint.
+async fn delete_checkpoint(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((name, id, ckid)): Path<(String, String, String)>,
+) -> Response {
+    if let Err(resp) = check_access(&state, &headers) {
+        return resp;
+    }
+    match state.history.remove_checkpoint(&name, &id, &ckid) {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => err_response(
+            StatusCode::NOT_FOUND,
+            format!("checkpoint '{ckid}' not found in conversation '{id}'"),
+        ),
+        Err(e) => err_response(status_for_history_error(&e), e.to_string()),
+    }
+}
+
+/// `POST /api/folders/{name}/conversations/{id}/checkpoints/{ckid}` —
+/// restore a conversation to a checkpoint (replaces its messages with the
+/// checkpoint's snapshot).
+async fn restore_checkpoint(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((name, id, ckid)): Path<(String, String, String)>,
+) -> Response {
+    if let Err(resp) = check_access(&state, &headers) {
+        return resp;
+    }
+    match state.history.restore_checkpoint(&name, &id, &ckid) {
+        Ok(true) => StatusCode::OK.into_response(),
+        Ok(false) => err_response(
+            StatusCode::NOT_FOUND,
+            format!("checkpoint '{ckid}' not found in conversation '{id}'"),
+        ),
+        Err(e) => err_response(status_for_history_error(&e), e.to_string()),
+    }
+}
+
 /// A conversation summary entry in the tree (no full message bodies).
 #[derive(Debug, Serialize)]
 struct TreeConversation {
@@ -757,7 +954,7 @@ async fn get_tree(State(state): State<AppState>, headers: HeaderMap) -> Response
                             .messages
                             .iter()
                             .find(|m| m.role == "user")
-                            .map(|m| m.content.as_text().trim().to_string())
+                            .map(|m| m.content_text().trim().to_string())
                             .unwrap_or_else(|| c.id.clone());
                         TreeConversation {
                             id: c.id.clone(),

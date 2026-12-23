@@ -2,16 +2,19 @@ mod agents;
 mod albert;
 mod config;
 mod context;
+mod files;
 mod history;
 mod prompt;
 mod routes;
 mod search;
+mod tools;
 
 use std::sync::Arc;
 
 use agents::AgentState;
 use config::Config;
 use context::ContextStore;
+use files::FileStore;
 use history::HistoryStore;
 use routes::{AppState, router};
 use search::SearchClient;
@@ -61,17 +64,23 @@ async fn main() {
                         continue;
                     }
                     let vision = probe_albert.probe_vision(&m.id).await;
+                    let tools = probe_albert.probe_tools(&m.id).await;
                     probe_agents
                         .set_capabilities(
                             &m.id,
                             crate::albert::ModelCapabilities {
                                 vision,
                                 audio: false,
-                                tools: false,
+                                tools,
                             },
                         )
                         .await;
-                    tracing::info!("vision probe: {} -> {}", m.id, vision);
+                    tracing::info!(
+                        "capability probe: {} -> vision: {}, tools: {}",
+                        m.id,
+                        vision,
+                        tools
+                    );
                 }
             });
         }
@@ -85,6 +94,7 @@ async fn main() {
         search: SearchClient::new(),
         contexts: ContextStore::new("contexts"),
         history: HistoryStore::new("history"),
+        files: FileStore::new("uploads"),
     };
 
     let app = router(state);

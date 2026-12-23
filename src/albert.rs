@@ -13,7 +13,7 @@ use crate::config::Config;
 /// (text + images). The Albert API accepts both; vision-capable models see
 /// the images, text-only models ignore them (or reject them, see
 /// `deepseek-v4-flash-0731`).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Content {
     /// Plain text content.
@@ -54,7 +54,7 @@ impl From<&str> for Content {
 }
 
 /// A single content part (OpenAI multimodal format).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum ContentPart {
     /// Plain text.
@@ -66,7 +66,7 @@ pub enum ContentPart {
 }
 
 /// The `image_url` part of an image content part.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ImageUrl {
     pub url: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -87,10 +87,64 @@ impl ImageUrl {
 }
 
 /// A chat message in the OpenAI-compatible format.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// `content` is `None` when the message carries `tool_calls` (the model
+/// requested tool execution instead of producing text). Messages with
+/// `role == "tool"` carry the tool result in `content` and reference the
+/// originating call via `tool_call_id`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub role: String,
-    pub content: Content,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<Content>,
+    /// Tool calls requested by the model (only on `role == "assistant"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<ToolCall>>,
+    /// Id of the tool call this message answers (only on `role == "tool"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+}
+
+impl ChatMessage {
+    /// The plain-text representation of this message's content (empty when
+    /// the message carries tool calls instead of text).
+    pub fn content_text(&self) -> String {
+        self.content.as_ref().map(|c| c.as_text()).unwrap_or_default()
+    }
+}
+
+/// A tool declaration sent to the model (OpenAI `tools` array).
+#[derive(Debug, Clone, Serialize)]
+pub struct Tool {
+    #[serde(rename = "type")]
+    pub tool_type: String,
+    pub function: ToolFunction,
+}
+
+/// The `function` part of a tool declaration.
+#[derive(Debug, Clone, Serialize)]
+pub struct ToolFunction {
+    pub name: String,
+    pub description: String,
+    /// JSON Schema describing the accepted arguments.
+    pub parameters: serde_json::Value,
+}
+
+/// A tool call requested by the model (OpenAI `tool_calls` array).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolCall {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub tool_type: String,
+    pub function: ToolCallFunction,
+}
+
+/// The `function` part of a tool call.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolCallFunction {
+    pub name: String,
+    /// JSON-encoded arguments string (NOT an object) — must be parsed.
+    pub arguments: String,
 }
 
 /// Request body for `POST /v1/chat/completions`.
@@ -102,6 +156,8 @@ pub struct ChatRequest {
     pub temperature: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tools: Option<Vec<Tool>>,
     pub stream: bool,
 }
 
@@ -131,6 +187,28 @@ pub struct Delta {
     /// Chain-of-thought deltas (vLLM `reasoning` field). Some models emit
     /// reasoning tokens before the visible answer.
     pub reasoning: Option<String>,
+    /// Tool-call deltas. `function.arguments` arrives fragmented across
+    /// chunks and must be concatenated per `index` before parsing.
+    #[serde(default)]
+    pub tool_calls: Option<Vec<DeltaToolCall>>,
+}
+
+/// A single tool-call delta in a streaming chunk.
+#[derive(Debug, Clone, Deserialize)]
+#[allow(dead_code)] // fields mirror the API response schema
+pub struct DeltaToolCall {
+    pub index: Option<u32>,
+    pub id: Option<String>,
+    #[serde(rename = "type")]
+    pub tool_type: Option<String>,
+    pub function: Option<DeltaToolCallFunction>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[allow(dead_code)] // fields mirror the API response schema
+pub struct DeltaToolCallFunction {
+    pub name: Option<String>,
+    pub arguments: Option<String>,
 }
 
 /// A complete (non-streaming) chat completion response.
@@ -156,6 +234,9 @@ pub struct CompletionMessage {
     pub content: Option<String>,
     /// Chain-of-thought produced by the model (non-streaming responses).
     pub reasoning: Option<String>,
+    /// Tool calls requested by the model (when it wants to use a tool).
+    #[serde(default)]
+    pub tool_calls: Option<Vec<ToolCall>>,
 }
 
 /// Token usage reported by the API (non-streaming responses and last chunk).
@@ -423,7 +504,7 @@ impl AlbertClient {
             model: model.to_string(),
             messages: vec![ChatMessage {
                 role: "user".to_string(),
-                content: Content::Parts(vec![
+                content: Some(Content::Parts(vec![
                     ContentPart::Text {
                         text: "This image has two halves of different colors. Name the two colors, left and right. Answer exactly: left=..., right=...".to_string(),
                     },
@@ -433,10 +514,13 @@ impl AlbertClient {
                             detail: None,
                         },
                     },
-                ]),
+                ])),
+                tool_calls: None,
+                tool_call_id: None,
             }],
             temperature: Some(0.0),
             max_tokens: Some(32),
+            tools: None,
             stream: false,
         };
 
@@ -454,6 +538,58 @@ impl AlbertClient {
             }
             Err(e) => {
                 tracing::debug!("vision probe for '{model}' failed: {e}");
+                false
+            }
+        }
+    }
+
+    /// Probe whether a chat model supports tool calling.
+    ///
+    /// Sends a trivial request with a `describe_image`-shaped tool declared
+    /// and asks the model to call it. A model that supports tools responds
+    /// with `tool_calls`; one that doesn't either ignores the `tools` field
+    /// or errors out. The probe is cheap (a few tokens).
+    pub async fn probe_tools(&self, model: &str) -> bool {
+        let request = ChatRequest {
+            model: model.to_string(),
+            messages: vec![ChatMessage {
+                role: "user".to_string(),
+                content: Some(
+                    "Call the describe_image tool with image='data:image/png;base64,AAAA'."
+                        .to_string()
+                        .into(),
+                ),
+                tool_calls: None,
+                tool_call_id: None,
+            }],
+            temperature: Some(0.0),
+            max_tokens: Some(64),
+            tools: Some(vec![Tool {
+                tool_type: "function".to_string(),
+                function: ToolFunction {
+                    name: "describe_image".to_string(),
+                    description: "Describe an image".to_string(),
+                    parameters: serde_json::json!({
+                        "type": "object",
+                        "properties": {
+                            "image": { "type": "string" }
+                        },
+                        "required": ["image"]
+                    }),
+                },
+            }]),
+            stream: false,
+        };
+
+        match self.chat(request).await {
+            Ok(completion) => completion
+                .choices
+                .first()
+                .and_then(|c| c.message.as_ref())
+                .and_then(|m| m.tool_calls.as_ref())
+                .is_some_and(|calls| !calls.is_empty()),
+            Err(e) => {
+                tracing::debug!("tools probe for '{model}' failed: {e}");
                 false
             }
         }

@@ -55,6 +55,18 @@ pub fn build_system_message(
         }
     }
 
+    // File guidance: attached files are referenced in the message as
+    // `[Fichier: <filename> (<mime>, id: <id>)]`. The model decides whether
+    // to call a tool (e.g. `describe_image`) to read the file; it must not
+    // claim to have seen the file's content without calling a tool.
+    parts.push(
+        "\n\nIf the user attached a file, it is referenced in the message as \
+         \"[Fichier: <nom> (<type>, id: <id>)]\". To read the file's content, \
+         call the appropriate tool with its id (e.g. describe_image for an \
+         image). Do not claim you saw the file's content without calling a tool."
+            .to_string(),
+    );
+
     parts.join("")
 }
 
@@ -70,7 +82,9 @@ pub fn build_messages(
     let mut messages = Vec::with_capacity(history.len() + 1);
     messages.push(ChatMessage {
         role: "system".to_string(),
-        content: system.into(),
+        content: Some(system.into()),
+        tool_calls: None,
+        tool_call_id: None,
     });
     messages.extend(history);
     messages
@@ -147,11 +161,13 @@ mod tests {
     fn messages_include_system_first() {
         let history = vec![ChatMessage {
             role: "user".into(),
-            content: "hi".into(),
+            content: Some("hi".into()),
+            tool_calls: None,
+            tool_call_id: None,
         }];
         let messages = build_messages(history.clone(), Some("ctx"), &[], None, None);
         assert_eq!(messages.len(), 2);
         assert_eq!(messages[0].role, "system");
-        assert_eq!(messages[1].content.as_text(), "hi");
+        assert_eq!(messages[1].content_text(), "hi");
     }
 }

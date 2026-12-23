@@ -16,6 +16,8 @@ pub struct Config {
     pub models: Vec<String>,
     /// Cheap model used for planning and history summarization.
     pub thinking_model: String,
+    /// Vision model used by the `describe_image` tool (must see images).
+    pub vision_model: String,
     /// Fraction of the model context window used before compacting history.
     pub max_context_ratio: f32,
 }
@@ -44,6 +46,8 @@ impl Config {
             .unwrap_or_default();
         let thinking_model = env::var("THINKING_MODEL")
             .unwrap_or_else(|_| "ministral-3-8b-instruct-2512".to_string());
+        let vision_model = env::var("VISION_MODEL")
+            .unwrap_or_else(|_| "gemma-4-31b-it".to_string());
         let max_context_ratio = env::var("MAX_CONTEXT_RATIO")
             .ok()
             .and_then(|r| r.parse().ok())
@@ -56,6 +60,7 @@ impl Config {
             access_token,
             models,
             thinking_model,
+            vision_model,
             max_context_ratio,
         }
     }
