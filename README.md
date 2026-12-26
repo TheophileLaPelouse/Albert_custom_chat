@@ -3,6 +3,8 @@
 A small, self-hosted chat bot for the French government **Albert API**
 ([albert.api.etalab.gouv.fr](https://albert.api.etalab.gouv.fr)), written in Rust.
 
+This was written entirely using Albert API as a test project, I do not know how to write rust. The Codebase.md file is used for describing to the model how the code works, for it to be able to work with limited context for the use of smaller AI models.
+
 - **Model choice** — pick any model exposed by the Albert API (dropdown in the UI).
 - **Web search** — optional DuckDuckGo search (no API key needed); results are injected into the prompt so the model can cite them.
 - **Custom contexts** — save your own system prompts (markdown files on the server, shared across devices).
