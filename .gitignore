@@ -6,3 +6,5 @@ history/*
 !history/.gitkeep
 uploads/*
 !uploads/.gitkeep
+
+.DS_Store

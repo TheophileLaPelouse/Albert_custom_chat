@@ -409,6 +409,24 @@ function truncate(s, max) {
   return s.length > max ? s.slice(0, max) + "…" : s;
 }
 
+// Build a short human-readable summary of a tool call's arguments, e.g.
+// `search_web(query="météo Paris", limit=5)`. Unknown tools fall back to the
+// raw JSON. Returns "" when there is nothing useful to show.
+function summarizeToolArgs(name, argumentsJson) {
+  if (!argumentsJson) return "";
+  let args;
+  try { args = JSON.parse(argumentsJson); } catch (_) { return truncate(String(argumentsJson), 80); }
+  if (!args || typeof args !== "object") return truncate(String(argumentsJson), 80);
+  const parts = [];
+  for (const [key, value] of Object.entries(args)) {
+    if (value == null) continue;
+    let v = typeof value === "string" ? value : JSON.stringify(value);
+    v = truncate(v, 60);
+    parts.push(`${key}="${v}"`);
+  }
+  return parts.join(", ");
+}
+
 // ---------- Models ----------
 function capabilityBadges(m) {
   const caps = (m && m.capabilities) || {};
@@ -578,13 +596,23 @@ async function sendMessage(steer = false) {
   let usage = null;
   // Tool activity: a small status line shown above the reply while the model
   // calls tools (e.g. describe_image). Created lazily on the first tool event.
+  // Each tool call gets its own line so the user can see the full sequence.
   let toolStatus = null;
+  let toolLines = [];
   const ensureToolStatus = () => {
     if (toolStatus) return toolStatus;
     toolStatus = document.createElement("div");
     toolStatus.className = "tool-status";
     assistant.wrap.insertBefore(toolStatus, assistant.bubble);
     return toolStatus;
+  };
+  const addToolLine = () => {
+    const el = ensureToolStatus();
+    const line = document.createElement("div");
+    line.className = "tool-status-line";
+    el.appendChild(line);
+    toolLines.push(line);
+    return line;
   };
 
   // Collapse the thinking block to a small icon once the reply is done.
@@ -645,18 +673,20 @@ async function sendMessage(steer = false) {
               updateJumpLatest();
             }
           } else if (parsed.type === "tool_call") {
-            // The model wants to run a tool (e.g. describe_image).
-            const el = ensureToolStatus();
-            el.classList.add("running");
-            el.textContent = `🔧 ${parsed.name}…`;
+            // The model wants to run a tool (e.g. search_web). Show the tool
+            // name and its arguments so the user can see what it's doing.
+            const line = addToolLine();
+            line.classList.add("running");
+            const args = summarizeToolArgs(parsed.name, parsed.arguments);
+            line.textContent = `🔧 ${parsed.name}${args ? `(${args})` : ""}…`;
             if (autoScrollEnabled) scrollToBottom();
             updateJumpLatest();
           } else if (parsed.type === "tool_result") {
-            const el = ensureToolStatus();
-            el.classList.remove("running");
+            const line = toolLines[toolLines.length - 1] || addToolLine();
+            line.classList.remove("running");
             const icon = parsed.ok ? "✅" : "⚠️";
             const summary = (parsed.summary || "").trim();
-            el.textContent = `${icon} ${parsed.name}${summary ? ` — ${truncate(summary, 120)}` : ""}`;
+            line.textContent = `${icon} ${parsed.name}${summary ? ` — ${truncate(summary, 120)}` : ""}`;
             if (autoScrollEnabled) scrollToBottom();
             updateJumpLatest();
           } else if (parsed.type === "done") {

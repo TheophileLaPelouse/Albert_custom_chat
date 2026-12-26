@@ -933,12 +933,18 @@ dialog::backdrop { background: rgba(0,0,0,0.6); }
   border-radius: 8px;
   padding: 4px 10px;
   margin-bottom: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.tool-status-line {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
-.tool-status.running {
+.tool-status-line.running {
   color: var(--accent-2);
 }
 
