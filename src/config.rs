@@ -18,8 +18,13 @@ pub struct Config {
     pub thinking_model: String,
     /// Vision model used by the `describe_image` tool (must see images).
     pub vision_model: String,
+    /// OCR model used by the `read_text_file` tool (extracts text from images).
+    pub ocr_model: String,
     /// Fraction of the model context window used before compacting history.
     pub max_context_ratio: f32,
+    /// Maximum number of tool-call rounds in the agent loop before the model
+    /// is forced to answer in plain text.
+    pub max_tool_iterations: usize,
 }
 
 impl Config {
@@ -48,10 +53,16 @@ impl Config {
             .unwrap_or_else(|_| "ministral-3-8b-instruct-2512".to_string());
         let vision_model = env::var("VISION_MODEL")
             .unwrap_or_else(|_| "gemma-4-31b-it".to_string());
+        let ocr_model = env::var("OCR_MODEL")
+            .unwrap_or_else(|_| "lightonocr-3-4b".to_string());
         let max_context_ratio = env::var("MAX_CONTEXT_RATIO")
             .ok()
             .and_then(|r| r.parse().ok())
             .unwrap_or(0.8);
+        let max_tool_iterations = env::var("MAX_TOOL_ITERATIONS")
+            .ok()
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(20);
 
         Config {
             albert_api_key,
@@ -61,7 +72,9 @@ impl Config {
             models,
             thinking_model,
             vision_model,
+            ocr_model,
             max_context_ratio,
+            max_tool_iterations,
         }
     }
 }

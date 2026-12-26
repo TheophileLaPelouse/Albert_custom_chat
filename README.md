@@ -60,6 +60,8 @@ Then open <http://localhost:8080>.
 | `ACCESS_TOKEN` | *(empty)* | Optional bearer token required on `/api/*` |
 | `MODELS` | *(all text-gen)* | Comma-separated allow-list of model ids for the failover pool, e.g. `ministral-3-8b-instruct-2512,gpt-oss-120b`. Leave empty to use all text-generation models. |
 | `THINKING_MODEL` | `ministral-3-8b-instruct-2512` | Cheap model used by the planner and summarizer agents |
+| `VISION_MODEL` | `gemma-4-31b-it` | Vision model used by the `describe_image` tool |
+| `OCR_MODEL` | `lightonocr-3-4b` | OCR model used by the `read_text_file` tool (extracts text from images) |
 | `MAX_CONTEXT_RATIO` | `0.8` | Fraction of the model context window used before history is compacted |
 
 ## API
@@ -78,6 +80,7 @@ Then open <http://localhost:8080>.
 | `DELETE` | `/api/folders/{name}` | Delete a folder and all its conversations |
 | `DELETE` | `/api/folders/{name}/conversations/{id}` | Delete a single conversation |
 | `GET` | `/api/tree` | Full folder/conversation tree (lightweight, no message bodies) — powers the sidebar |
+| `GET` | `/api/usage?days=30` | Usage statistics (tokens, cost, requests, kWh, kgCO2eq per model + rate limits) — powers the 📊 usage page |
 
 ### `POST /api/chat` body
 

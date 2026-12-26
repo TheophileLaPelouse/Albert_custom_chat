@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Usage — Albert Chat</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <h1>Usage</h1>
+    <div class="controls">
+      <label for="usage-days">Period</label>
+      <select id="usage-days">
+        <option value="7">7 days</option>
+        <option value="30" selected>30 days</option>
+        <option value="90">90 days</option>
+        <option value="365">1 year</option>
+        <option value="1095">3 years</option>
+        <option value="3650">10 years</option>
+      </select>
+      <a class="usage-back" href="index.html" title="Back to chat">← Chat</a>
+      <button id="theme-toggle" title="Toggle day/night mode">🌙</button>
+    </div>
+  </header>
+
+  <main class="usage-page">
+    <section class="usage-summary" id="usage-summary">
+      <div class="usage-summary-loading">Loading usage…</div>
+    </section>
+
+    <section class="usage-table-card">
+      <h2>Usage by model</h2>
+      <div class="usage-table-wrap">
+        <table class="usage-table" id="usage-table">
+          <thead>
+            <tr>
+              <th>Model</th>
+              <th class="num">Requests</th>
+              <th class="num">Prompt tokens</th>
+              <th class="num">Completion tokens</th>
+              <th class="num">Total tokens</th>
+              <th class="num">Cost (€)</th>
+              <th class="num">Energy (kWh)</th>
+              <th class="num">CO₂ (kgCO₂eq)</th>
+            </tr>
+          </thead>
+          <tbody id="usage-table-body"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="usage-charts-row" id="usage-charts-row">
+      <div class="usage-chart-card">
+        <h2>Tokens per model</h2>
+        <canvas id="chart-tokens" height="320"></canvas>
+      </div>
+      <div class="usage-chart-card">
+        <h2>Cost per model (€)</h2>
+        <canvas id="chart-cost" height="320"></canvas>
+      </div>
+      <div class="usage-chart-card">
+        <h2>Energy per model (kWh)</h2>
+        <canvas id="chart-energy" height="320"></canvas>
+      </div>
+      <div class="usage-chart-card">
+        <h2>CO₂ per model (kgCO₂eq)</h2>
+        <canvas id="chart-co2" height="320"></canvas>
+      </div>
+      <div class="usage-chart-card">
+        <h2>Requests per model</h2>
+        <canvas id="chart-requests" height="320"></canvas>
+      </div>
+    </section>
+
+    <section class="usage-chart-card usage-history-card">
+      <h2>Usage over time</h2>
+      <canvas id="chart-history" height="320"></canvas>
+    </section>
+
+    <section class="usage-limits" id="usage-limits" hidden>
+      <h2>Rate limits</h2>
+      <div id="usage-limits-body"></div>
+    </section>
+  </main>
+
+  <script src="usage.js"></script>
+</body>
+</html>

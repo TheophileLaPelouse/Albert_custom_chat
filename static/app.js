@@ -13,6 +13,14 @@ const state = {
   accessToken: localStorage.getItem("access_token") || "",
   attachments: [], // [{kind: "image"|"audio", id, filename, mime?, size?, text?, dataUrl?}]
   checkpoints: [], // [{id, label, created_at, messages, partial}] — active conversation
+  // Tools the model may call. `tools` is the list of available tools loaded
+  // from /api/tools; `selectedTools` is the set of enabled tool names. When
+  // `selectedTools` is null, all tools are enabled.
+  tools: [], // [{name, description, parameters}]
+  selectedTools: null, // null = all tools enabled
+  // Agent-loop tool-call limit. Defaults to the server value (from
+  // /api/tools); a user override is persisted in localStorage.
+  maxToolIterations: parseInt(localStorage.getItem("maxToolIterations"), 10) || 20,
   // When the user sends a steering message while streaming, the current
   // generation is aborted and a new one starts with the clarification
   // appended. This flag tells the abort handler not to treat it as a stop.
@@ -29,7 +37,13 @@ const contextSel = $("#context");
 const treeEl = $("#tree");
 const newChatBtn = $("#new-chat");
 const editFolderBtn = $("#edit-folder");
-const websearchChk = $("#websearch");
+const toolsToggle = $("#tools-toggle");
+const toolsMenu = $("#tools-menu");
+const toolsDropdown = $("#tools-dropdown");
+const toolsList = $("#tools-list");
+const toolsAllBtn = $("#tools-all");
+const toolsNoneBtn = $("#tools-none");
+const toolsLimitInput = $("#tools-limit-input");
 const deepthinkingChk = $("#deepthinking");
 const dialog = $("#context-dialog");
 const folderDialog = $("#folder-dialog");
@@ -552,7 +566,8 @@ async function sendMessage(steer = false) {
     model,
     messages: state.history,
     context: contextSel.value || null,
-    web_search: websearchChk.checked,
+    tools: state.selectedTools,
+    max_tool_iterations: state.maxToolIterations,
     deep_thinking: deepthinkingChk.checked,
     folder: state.folder,
     conversation_id: state.conversationId,
@@ -1281,6 +1296,91 @@ function initTheme() {
   });
 }
 
+// ---------- Tools menu ----------
+// The model can call tools (describe_image, read_text_file, search_web,
+// fetch_url). The 🧰 button opens a dropdown where the user picks which tools
+// are enabled. `state.selectedTools` is null (all enabled) or an array of
+// names; the chat request sends it as `tools`.
+
+async function loadTools() {
+  try {
+    const resp = await api("/api/tools");
+    const data = await resp.json();
+    state.tools = data.data || [];
+    if (typeof data.max_tool_iterations === "number") {
+      state.maxToolIterations = data.max_tool_iterations;
+    }
+    renderToolsMenu();
+  } catch (e) {
+    // Non-fatal: the chat still works, tools just can't be configured.
+    console.warn("Could not load tools:", e.message);
+  }
+}
+
+function renderToolsMenu() {
+  toolsList.innerHTML = "";
+  for (const tool of state.tools) {
+    const label = document.createElement("label");
+    label.className = "tools-item";
+    const chk = document.createElement("input");
+    chk.type = "checkbox";
+    chk.value = tool.name;
+    chk.checked = state.selectedTools === null || state.selectedTools.includes(tool.name);
+    chk.addEventListener("change", () => {
+      const names = state.tools.map((t) => t.name);
+      const selected = names.filter((n) => {
+        const box = toolsList.querySelector(`input[value="${CSS.escape(n)}"]`);
+        return box && box.checked;
+      });
+      state.selectedTools = selected.length === names.length ? null : selected;
+      updateToolsToggle();
+    });
+    const name = document.createElement("span");
+    name.className = "tools-item-name";
+    name.textContent = tool.name;
+    const desc = document.createElement("span");
+    desc.className = "tools-item-desc";
+    desc.textContent = tool.description || "";
+    label.appendChild(chk);
+    label.appendChild(name);
+    label.appendChild(desc);
+    toolsList.appendChild(label);
+  }
+  // Max tool rounds: a numeric input bound to `state.maxToolIterations`.
+  // The value is clamped to 1..=100 and persisted so it survives reloads.
+  if (toolsLimitInput) {
+    toolsLimitInput.value = state.maxToolIterations;
+    toolsLimitInput.addEventListener("change", () => {
+      let v = parseInt(toolsLimitInput.value, 10);
+      if (Number.isNaN(v)) v = state.maxToolIterations;
+      v = Math.min(100, Math.max(1, v));
+      state.maxToolIterations = v;
+      toolsLimitInput.value = v;
+      localStorage.setItem("maxToolIterations", String(v));
+    });
+  }
+  updateToolsToggle();
+}
+
+// Highlight the 🧰 button when some (but not all) tools are disabled.
+function updateToolsToggle() {
+  const allEnabled = state.selectedTools === null;
+  const noneEnabled = state.selectedTools !== null && state.selectedTools.length === 0;
+  toolsToggle.classList.toggle("partial", !allEnabled && !noneEnabled);
+  toolsToggle.classList.toggle("off", noneEnabled);
+  toolsToggle.title = allEnabled
+    ? "All tools enabled — click to choose"
+    : noneEnabled
+      ? "No tools enabled — click to choose"
+      : "Some tools enabled — click to choose";
+}
+
+function toggleToolsMenu(open) {
+  const show = open !== undefined ? open : toolsDropdown.hidden;
+  toolsDropdown.hidden = !show;
+  toolsToggle.classList.toggle("active", show);
+}
+
 // ---------- Init ----------
 function init() {
   if (window.mermaid) {
@@ -1290,6 +1390,7 @@ function init() {
   loadModels();
   loadContexts();
   loadFolders();
+  loadTools();
   initResizer();
 
   // Track whether the user is reading older content: scrolling up disables
@@ -1349,9 +1450,23 @@ function init() {
   editFolderBtn.addEventListener("click", openFolderDialog);
   $("#folder-create").addEventListener("click", createFolderFromDialog);
   $("#folder-delete").addEventListener("click", deleteFolderFromDialog);
-  websearchChk.addEventListener("change", () => localStorage.setItem("web_search", websearchChk.checked));
+  toolsToggle.addEventListener("click", (e) => {
+    e.stopPropagation();
+    toggleToolsMenu();
+  });
+  toolsAllBtn.addEventListener("click", () => {
+    state.selectedTools = null;
+    renderToolsMenu();
+  });
+  toolsNoneBtn.addEventListener("click", () => {
+    state.selectedTools = [];
+    renderToolsMenu();
+  });
+  // Close the dropdown when clicking outside of it.
+  document.addEventListener("click", (e) => {
+    if (!toolsMenu.contains(e.target)) toggleToolsMenu(false);
+  });
   deepthinkingChk.addEventListener("change", () => localStorage.setItem("deep_thinking", deepthinkingChk.checked));
-  websearchChk.checked = localStorage.getItem("web_search") === "true";
   deepthinkingChk.checked = localStorage.getItem("deep_thinking") === "true";
   $("#edit-context").addEventListener("click", () => openContextDialog(contextSel.value));
   $("#context-save").addEventListener("click", saveContextFromDialog);

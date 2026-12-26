@@ -22,7 +22,8 @@ routes.rs  ← all HTTP handlers, AppState, router, auth, SSE orchestration
    ├── prompt.rs   — build_system_message / build_messages (system prompt assembly)
    ├── context.rs  — ContextStore (user system prompts, markdown files in contexts/)
    ├── history.rs  — HistoryStore (folders + conversations + rolling summary, JSON in history/)
-   ├── search.rs   — SearchClient (DuckDuckGo web search)
+   ├── search.rs   — SearchClient (DuckDuckGo web search + fetch_page for reading web pages)
+   ├── tools.rs    — ToolRegistry (describe_image, read_text_file, search_web, fetch_url)
    └── config.rs   — Config from .env
 main.rs — wires everything into AppState, starts server
 ```
@@ -40,18 +41,21 @@ main.rs — wires everything into AppState, starts server
 
 | File | Size | What lives there |
 |---|---|---|
-| `src/routes.rs` | ~760 lines | All HTTP handlers, `AppState` (27), `router()` (37), `ChatBody` (65), `chat()` (134), `stream_with_failover` (404), `models()` (456, includes capabilities), `upload()` (494, image/audio), folder/tree handlers (524–660), `check_access` (671), error→status mappers (694–720) |
-| `src/agents.rs` | ~440 lines | `ModelPool` (26), `ThinkingAgent` (102), `estimate_tokens` (149), `compact_history` (166), `draft_plan` (219), `summarize_folder` (254), `AgentState` (311, `capabilities` map at 318, `set_capabilities` at 333) |
-| `src/albert.rs` | ~540 lines | API types: `Content` (18, enum Text/Parts), `ContentPart` (59, text/image_url), `ImageUrl` (70), `ChatMessage` (91), `ChatRequest` (19), `ChatChunk` (32), `Delta` (49), `Usage` (84), `ModelEntry` (93), `ModelCapabilities` (199), `ModelWithCapabilities` (214), `Transcription` (223), `AlbertError` (115), `AlbertClient` (147), `probe_vision` (416), `transcribe_audio` (466) |
+| `src/routes.rs` | ~900 lines | All HTTP handlers, `AppState` (27), `router()` (37), `ChatBody` (65), `chat()` (134), `list_tools` (447), `models()` (470, includes capabilities), `get_usage` (505, proxies Albert `/v1/usage` + `/v1/limits`, aggregates per model), `upload()` (508, image/audio), folder/tree handlers (538–674), `check_access` (685), error→status mappers (708–734) |
+| `src/agents.rs` | ~620 lines | `ModelPool` (26), `ThinkingAgent` (102), `estimate_tokens` (149), `compact_history` (166), `draft_plan` (219), `summarize_folder` (254), `run_agent_loop` (414, tool error recovery), `AgentState` (560, `capabilities` map, `set_capabilities`) |
+| `src/albert.rs` | ~620 lines | API types: `Content` (18, enum Text/Parts), `ContentPart` (59, text/image_url), `ImageUrl` (70), `ChatMessage` (91), `ChatRequest` (19), `ChatChunk` (32), `Delta` (49), `Usage` (84), `EnvironmentalImpacts` (255, kWh/kgCO2eq), `UsageBucket` (262), `UsagesResponse` (277), `LimitResponse` (283), `ModelLimitsResponse` (291), `LimitsResponse` (298), `ModelEntry` (93), `ModelCapabilities` (199), `ModelWithCapabilities` (214), `Transcription` (223), `AlbertError` (115), `AlbertClient` (147, incl. `get_usage` ~line 430 and `get_limits` ~line 477), `probe_vision` (416), `transcribe_audio` (466) |
 | `src/history.rs` | ~380 lines | `Conversation` (10), `FolderSummary` (21), `Folder` (28), `HistoryStore` (144), `HistoryError` (121) |
-| `src/prompt.rs` | ~110 lines | `build_system_message` (13), `build_messages` (62) |
+| `src/prompt.rs` | ~130 lines | `build_system_message` (13), `build_messages` (62) |
 | `src/context.rs` | ~130 lines | `Context` (6), `ContextStore` (38), `DEFAULT_CONTEXT` (112) |
-| `src/search.rs` | ~230 lines | `SearchClient` (13), `parse_results` (107), `parse_instant_answer` (182) |
+| `src/search.rs` | ~430 lines | `SearchClient` (13), `parse_results` (107), `parse_instant_answer` (182), `fetch_page` (web page reading + SSRF guard) |
+| `src/tools.rs` | ~700 lines | `ToolRegistry` (30), `describe_image` (90), `read_text_file` (200), `search_web` (280), `fetch_url` (340), `declarations_for` (77) |
 | `src/config.rs` | ~60 lines | `Config` (5), `Config::from_env` (23) |
 | `src/main.rs` | ~50 lines | module decls, `main()` (21), AppState wiring |
-| `static/index.html` | ~120 lines | topbar, sidebar (file tree), chat area, composer, dialogs |
-| `static/app.js` | ~880 lines | all frontend logic (see section map below) |
-| `static/style.css` | ~430 lines | dark + light themes (CSS vars), sidebar/tree styles, chat bubbles |
+| `static/index.html` | ~120 lines | topbar (incl. 📊 link to usage page), sidebar (file tree), chat area, composer (incl. 🧰 tools menu), dialogs |
+| `static/app.js` | ~1450 lines | all frontend logic (see section map below) |
+| `static/usage.html` | ~60 lines | usage dashboard page: summary cards, 5 barplot canvases (tokens/cost/energy/CO₂/requests), rate limits |
+| `static/usage.js` | ~300 lines | usage page logic: fetch `/api/usage`, native-canvas barplots (`drawBarChart`), summary cards, limits bars, period selector (7/30/90/365 days, persisted in localStorage) |
+| `static/style.css` | ~950 lines | dark + light themes (CSS vars), sidebar/tree styles, chat bubbles, tools menu, usage page (`.usage-*`) |
 
 ## Task → file/function lookup
 
@@ -60,6 +64,7 @@ main.rs — wires everything into AppState, starts server
 | I want to… | Open | Edit |
 |---|---|---|
 | Add/change an HTTP endpoint | `src/routes.rs` | register in `router()` (37); write handler near siblings (524–660); add error mapping in `status_for_*` (694–720) |
+| Change usage dashboard (barplots, period, limits) | `static/usage.html` + `static/usage.js` + `src/routes.rs` | page markup, `drawBarChart` in usage.js, `get_usage` handler (routes.rs 505) |
 | Change chat request/response shape | `src/routes.rs` | `ChatBody` (65), `SseEvent` enum (96), `chat()` (134) |
 | Change model capabilities (vision/audio/tools) | `src/albert.rs` + `src/main.rs` | `ModelCapabilities` (199), `probe_vision` (416), `transcribe_audio` (466); probe loop in `main.rs` (48) |
 | Change file upload handling (image/audio) | `src/routes.rs` | `upload()` (494); `ImageUrl::from_bytes` in `albert.rs` (70) |
@@ -69,7 +74,9 @@ main.rs — wires everything into AppState, starts server
 | Change system prompt assembly / context injection | `src/prompt.rs` | `build_system_message` (13), `build_messages` (62) |
 | Change folder/conversation storage | `src/history.rs` | `Folder` (28), `HistoryStore` (144); handlers in `routes.rs` (524–660) |
 | Change rolling-summary logic | `src/agents.rs` + `src/history.rs` | `summarize_folder` (252), `Folder::conversations_after` (history.rs ~line 100), pointer logic in `chat()` (routes.rs 184) |
-| Change web search provider/parsing | `src/search.rs` | `SearchClient::search` (17), `parse_results` (107), `parse_instant_answer` (182) |
+| Change web search provider/parsing | `src/search.rs` | `SearchClient::search` (17), `parse_results` (107), `parse_instant_answer` (182), `fetch_page` (page reading) |
+| Add/change a tool (search_web, fetch_url, ...) | `src/tools.rs` | `ToolRegistry::new` (30), tool fns + handlers |
+| Filter which tools the model may call | `src/tools.rs` + `src/routes.rs` | `declarations_for` (tools.rs 77), `ChatBody.tools` (routes.rs 96), `list_tools` (routes.rs 447) |
 | Change contexts (user system prompts) | `src/context.rs` | `ContextStore` (38) |
 | Add/remove env var | `src/config.rs` | `Config` (5) + `from_env` (23); document in `README.md` table |
 | Change API client (headers, retries, streaming) | `src/albert.rs` | `AlbertClient` (147), `chat_stream` (~line 190) |
@@ -88,6 +95,7 @@ main.rs — wires everything into AppState, starts server
 | Change styling | `static/style.css` | CSS vars at top (`:root` + `:root[data-theme="light"]`), sidebar/tree (~line 30–180), chat bubbles (~line 240) |
 | Change context dialog | `static/app.js` | `openContextDialog()` (504), `saveContextFromDialog()` (512), `deleteContextFromDialog()` (530) |
 | Change init / event listeners | `static/app.js` | `init()` (825) |
+| Change tools selection menu (🧰) | `static/app.js` + `static/index.html` + `static/style.css` | `loadTools()` / `renderToolsMenu()` / `updateToolsToggle()` in app.js; `.tools-menu`/`.tools-dropdown` in style.css; composer HTML in index.html |
 | Change stop-generation behavior | `static/app.js` | `sendMessage()` (269), `setBusy()` (~290), send-button click handler in `init()` (~825) |
 | Change model capability badges / upload availability | `static/app.js` | `capabilityBadges()` (200), `loadModels()` (209), `updateUploadAvailability()` (235) |
 | Change file attachments (image/audio) | `static/app.js` | `renderAttachments()` (434), `clearAttachments()` (472), `handleFile()` (478); composer HTML in `index.html` |
@@ -106,11 +114,31 @@ main.rs — wires everything into AppState, starts server
 - **Tests**: unit tests in `#[cfg(test)] mod tests` at the bottom of each file; use `tempfile::tempdir()`
   for store tests. Run: `cargo test`.
 - **Streaming**: SSE via `Sse::new(stream).keep_alive(...)`; events are `SseEvent` variants
-  (`delta`/`thinking`/`done`/`error`). The `done` event carries `conversation_id`.
+  (`delta`/`thinking`/`tool_call`/`tool_result`/`done`/`error`). The `done` event carries
+  `conversation_id`.
+- **Tools**: the model can call `describe_image`, `read_text_file`, `search_web`, `fetch_url`.
+  The user picks which tools are enabled via the 🧰 menu in the composer (loaded from
+  `GET /api/tools`). The chat body sends `tools`: `null` (all), `[]` (none), or a list of
+  names; `ToolRegistry::declarations_for` (tools.rs) filters the declarations accordingly.
+  When a tool fails, `run_agent_loop` (agents.rs) wraps the error in a recoverable message
+  ("ERREUR du tool ... (récupérable)") that tells the model to retry with corrected
+  arguments, try another tool, or answer directly — the system prompt (prompt.rs) reinforces
+  this. Tool results are fed back as `role: "tool"` messages with `tool_call_id`; the loop
+  runs up to `MAX_TOOL_ITERATIONS` iterations (default 20, env `MAX_TOOL_ITERATIONS`). The
+  limit can be overridden per message via `max_tool_iterations` in the chat body (clamped to
+  1..=100); the 🧰 menu exposes it as an editable "Max tool rounds" number input (persisted in
+  localStorage).
 - **Inner thinking**: `reasoning` deltas from the model are ALWAYS streamed as `thinking` SSE
   events (no `show_thinking` toggle — removed). The frontend shows the thinking block live while
   streaming, then collapses it to a small 💭 icon (`collapseThinking()` in `app.js`); clicking it
   expands again (`expandThinking()`). CSS: `.thinking.collapsed-icon .thinking-toggle`.
+- **Usage dashboard**: `GET /api/usage?days=N` (routes.rs `get_usage`, N clamped 1..=365, default
+  30) proxies the Albert API: it calls `GET /v1/usage` **once per model** (the API only returns
+  daily buckets, filtered by the `model` query param) and aggregates tokens/cost/requests/kWh/
+  kgCO2eq per model, plus `GET /v1/limits` for rate limits (best effort). The frontend page
+  `static/usage.html` (linked from the topbar 📊 button) renders summary cards + 5 native-canvas
+  barplots (tokens, cost, energy, CO₂, requests) and rate-limit bars. No chart library — canvas
+  drawing lives in `drawBarChart()` in `static/usage.js`.
 - **Auto-scroll**: while streaming, the chat only auto-scrolls when the user is already near the
   bottom (`isNearBottom()`, 80px tolerance). Scrolling up disables auto-scroll so streaming never
   yanks the view down; a floating `#jump-latest` "↓" button appears (`.jump-latest.visible`) and

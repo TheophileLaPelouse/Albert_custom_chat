@@ -17,7 +17,6 @@ use context::ContextStore;
 use files::FileStore;
 use history::HistoryStore;
 use routes::{AppState, router};
-use search::SearchClient;
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -90,8 +89,7 @@ async fn main() {
     let state = AppState {
         config: Arc::new(config.clone()),
         albert,
-        agents,
-        search: SearchClient::new(),
+        agents: agents.clone(),
         contexts: ContextStore::new("contexts"),
         history: HistoryStore::new("history"),
         files: FileStore::new("uploads"),

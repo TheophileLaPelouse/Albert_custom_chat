@@ -15,18 +15,25 @@ function calling).
 ### Le flux complet
 
 1. **`src/routes.rs`** — dans le handler `chat()`, la requête est construite
-   avec la liste des outils :
+   avec la liste des outils sélectionnés par l'utilisateur (`body.tools`) :
 
    ```rust
+   // `None` = tous les tools, `Some([])` = aucun, `Some(names)` = seulement ceux-là.
+   let tools = state.agents.tools.declarations_for(body.tools.as_deref());
+   let tools = if tools.is_empty() { None } else { Some(tools) };
    let request = ChatRequest {
        model: body.model.clone(),
        messages,
        temperature: body.temperature,
        max_tokens: body.max_tokens,
        stream: true,
-       tools: Some(state.agents.tools.declarations()),   // ← les outils
+       tools,
    };
    ```
+
+   L'utilisateur choisit les tools activés via le menu 🧰 de l'interface
+   (chargé depuis `GET /api/tools`). Le champ `tools` du body est envoyé par
+   le frontend : `null` (tous), `[]` (aucun) ou une liste de noms.
 
 2. **`src/tools.rs`** — `ToolRegistry::declarations()` transforme chaque
    `RegisteredTool` en déclaration OpenAI :
@@ -74,7 +81,17 @@ function calling).
    - il exécute le handler via `state.tools.execute(...)`,
    - il renvoie le résultat au modèle comme message `role: "tool"` avec
      `tool_call_id`,
-   - il boucle (max 8 itérations) jusqu'à ce que le modèle réponde en texte.
+   - il boucle (max `MAX_TOOL_ITERATIONS` itérations, défaut 20) jusqu'à ce
+     que le modèle réponde en texte. La limite peut être surchargée par
+     message via le champ `max_tool_iterations` du body `/api/chat` (clampé
+     à 1..=100) ; l'UI l'expose dans le menu 🧰 (« Max tool rounds »).
+
+   **Gestion des erreurs** : quand un tool échoue, le message renvoyé au
+   modèle est enveloppé dans un texte explicite (« ERREUR du tool ...
+   (récupérable) ») qui invite le modèle à réessayer avec des arguments
+   corrigés, à utiliser un autre tool, ou à répondre directement — au lieu de
+   traiter l'échec comme la fin de la tâche. Le prompt système (`src/prompt.rs`)
+   renforce cette consigne.
 
 ### Le rôle du prompt système
 
@@ -117,6 +134,7 @@ pub struct ToolContext<'a> {
     pub albert: &'a AlbertClient,  // pour appeler d'autres modèles (vision, etc.)
     pub config: &'a Config,        // clés API, modèles, réglages
     pub files: &'a FileStore,      // fichiers uploadés (lire par id)
+    pub search: &'a SearchClient,  // recherche web + fetch de pages (search_web, fetch_url)
 }
 ```
 
@@ -133,7 +151,7 @@ Dans `src/tools.rs`, ajoutez une fonction `fn mon_tool() -> RegisteredTool` :
 fn mon_tool() -> RegisteredTool {
     RegisteredTool {
         name: "mon_tool",
-        description: "Description claire en français : quand l'appeler, ce \
+        description: "Description claire en français ou anglais : quand l'appeler, ce \
                       qu'il fait, ce qu'il renvoie. Mentionnez les cas \
                       d'usage (ex. 'Appelez ce tool quand l'utilisateur ...').",
         parameters: json!({
@@ -260,10 +278,10 @@ cargo clippy --all-targets
 - **`transcribe_audio(file_id)`** — réutilise `ctx.files.read(file_id)` +
   `ctx.albert.transcribe_audio(...)` (whisper-large-v3) pour retranscrire un
   fichier audio déjà stocké.
-- **`search_web(query)`** — appelle le module `search.rs` existant et renvoie
-  les résultats formatés.
-- **`read_text_file(file_id)`** — lit les bytes d'un fichier texte uploadé et
-  les renvoie au modèle.
 
-Tous ces tools suivent exactement le même patron : déclaration + handler +
-enregistrement dans le registre.
+> **Déjà implémentés** : `describe_image(file_id, question?)` (vision),
+> `read_text_file(file_id)` (OCR via `lightonocr-3-4b`, configurable par
+> `OCR_MODEL`), `search_web(query, limit?)` (recherche DuckDuckGo via
+> `SearchClient`) et `fetch_url(url)` (lecture du texte d'une page web, avec
+> garde anti-SSRF et extraction HTML→texte). Ils suivent exactement le patron
+> décrit dans ce guide.

@@ -1,4 +1,7 @@
-use scraper::{Html, Selector};
+use std::time::Duration;
+
+use futures_util::StreamExt;
+use scraper::{ElementRef, Html, Selector};
 
 /// A single web search result.
 #[derive(Debug, Clone, serde::Serialize)]
@@ -19,6 +22,18 @@ impl SearchClient {
         SearchClient {
             http: reqwest::Client::builder()
                 .user_agent("Mozilla/5.0 (compatible; app_ia/0.1)")
+                // 15s cap so a slow page never blocks the agent loop.
+                .timeout(Duration::from_secs(15))
+                // Follow redirects only when the target is a safe public URL
+                // (basic SSRF guard: a redirect must not land on localhost or
+                // a private address).
+                .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                    if is_safe_url(attempt.url()) {
+                        attempt.follow()
+                    } else {
+                        attempt.stop()
+                    }
+                }))
                 .build()
                 .expect("failed to build HTTP client"),
         }
@@ -78,6 +93,60 @@ impl SearchClient {
 
         Ok(parse_instant_answer(&json, limit))
     }
+
+    /// Fetch the text content of a public web page.
+    ///
+    /// Protections:
+    /// - Only `http`/`https` URLs pointing at public hosts (no localhost,
+    ///   private IPs, link-local or cloud-metadata addresses) — basic SSRF
+    ///   guard. Redirects are followed only when the target is also safe.
+    /// - The body is capped at `MAX_FETCH_BYTES` and the HTML is stripped to
+    ///   plain text (scripts/styles removed), so raw markup never reaches the
+    ///   model.
+    ///
+    /// Returns the extracted text, truncated to `MAX_FETCH_CHARS`.
+    pub async fn fetch_page(&self, url: &str) -> Result<String, String> {
+        let parsed = reqwest::Url::parse(url).map_err(|e| format!("invalid URL: {e}"))?;
+        if !is_safe_url(&parsed) {
+            return Err(
+                "URL refusée : seuls les sites web publics (http/https) sont autorisés".to_string(),
+            );
+        }
+
+        let resp = self
+            .http
+            .get(parsed)
+            .send()
+            .await
+            .map_err(|e| format!("fetch request failed: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("fetch returned HTTP {}", resp.status()));
+        }
+
+        // Cap the body size: check Content-Length first, then stream with a cap.
+        if let Some(len) = resp.content_length()
+            && len > MAX_FETCH_BYTES as u64
+        {
+            return Err(format!("page too large ({len} bytes)"));
+        }
+        let mut body = Vec::new();
+        let mut stream = resp.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|e| format!("read body: {e}"))?;
+            if body.len() + chunk.len() > MAX_FETCH_BYTES {
+                break; // truncate
+            }
+            body.extend_from_slice(&chunk);
+        }
+
+        let html = String::from_utf8_lossy(&body);
+        let text = html_to_text(&html);
+        let text = text.trim();
+        if text.is_empty() {
+            return Err("page contains no extractable text".to_string());
+        }
+        Ok(truncate_chars(text, MAX_FETCH_CHARS))
+    }
 }
 
 impl Default for SearchClient {
@@ -98,6 +167,93 @@ fn urlencode(s: &str) -> String {
         }
     }
     out
+}
+
+/// Maximum number of bytes fetched from a page (body is truncated beyond this).
+const MAX_FETCH_BYTES: usize = 200 * 1024;
+/// Maximum number of characters of extracted text returned to the model.
+const MAX_FETCH_CHARS: usize = 40_000;
+
+/// Basic SSRF guard: only public `http`/`https` URLs are allowed.
+///
+/// Rejects non-http schemes, hostless URLs, obvious local/internal hostnames
+/// (localhost, *.local, *.internal) and private/reserved IP addresses
+/// (loopback, RFC1918, link-local incl. 169.254.169.254 metadata, ...).
+fn is_safe_url(url: &reqwest::Url) -> bool {
+    if !matches!(url.scheme(), "http" | "https") {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    // `host_str()` keeps the brackets for IPv6 (`[::1]`); strip them so the
+    // address can be parsed as an `IpAddr`.
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let host = host.to_ascii_lowercase();
+    if host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+    {
+        return false;
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return !is_private_ip(ip);
+    }
+    true
+}
+
+fn is_private_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_unspecified()
+        }
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.segments()[0] & 0xfe00 == 0xfc00 // fc00::/7 unique local
+                || v6.segments()[0] & 0xffc0 == 0xfe80 // fe80::/10 link-local
+        }
+    }
+}
+
+/// Extract the visible text of an HTML document, skipping script/style/etc.
+fn html_to_text(html: &str) -> String {
+    let document = Html::parse_document(html);
+    let mut out = Vec::new();
+    collect_text(document.root_element(), &mut out);
+    out.join(" ").split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn collect_text(el: ElementRef<'_>, out: &mut Vec<String>) {
+    let name = el.value().name();
+    if matches!(
+        name,
+        "script" | "style" | "noscript" | "template" | "svg" | "head"
+    ) {
+        return;
+    }
+    for child in el.children() {
+        if let Some(text) = child.value().as_text() {
+            out.push(text.text.to_string());
+        } else if let Some(child_el) = ElementRef::wrap(child) {
+            collect_text(child_el, out);
+        }
+    }
+}
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max).collect();
+        out.push_str("\n…[truncated]");
+        out
+    }
 }
 
 /// Parse DuckDuckGo HTML search results.
@@ -257,6 +413,39 @@ mod tests {
             decode_ddg_url("https://plain.example/x"),
             "https://plain.example/x"
         );
+    }
+
+    #[tokio::test]
+    async fn rejects_unsafe_urls() {
+        let client = SearchClient::new();
+        for url in [
+            "http://localhost:8080/",
+            "http://127.0.0.1/",
+            "http://[::1]/",
+            "http://169.254.169.254/latest/meta-data",
+            "http://192.168.1.1/",
+            "http://10.0.0.1/",
+            "http://172.16.0.1/",
+            "ftp://example.com/",
+        ] {
+            let err = client.fetch_page(url).await.unwrap_err();
+            assert!(err.contains("refusée"), "url {url}: {err}");
+        }
+    }
+
+    #[test]
+    fn strips_html_to_text() {
+        let html = r#"<html><head><title>T</title></head><body>
+            <h1>Hello</h1><p>World <a href="x">link</a></p>
+            <script>alert("xss")</script><style>.a{}</style>
+        </body></html>"#;
+        let text = html_to_text(html);
+        assert!(text.contains("Hello"));
+        assert!(text.contains("World"));
+        assert!(text.contains("link"));
+        assert!(!text.contains("alert"));
+        assert!(!text.contains("xss"));
+        assert!(!text.contains(".a"));
     }
 
     #[test]

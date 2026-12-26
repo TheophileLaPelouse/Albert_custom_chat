@@ -15,6 +15,7 @@
       <label for="context">Context</label>
       <select id="context"></select>
       <button id="edit-context" title="Edit selected context">✎</button>
+      <a class="usage-back" href="usage.html" title="Usage statistics">📊</a>
       <button id="theme-toggle" title="Toggle day/night mode">🌙</button>
     </div>
   </header>
@@ -42,10 +43,21 @@
         <div class="composer-row">
           <button id="upload" title="Attach an image or audio file" type="button">📎</button>
           <input type="file" id="file-input" accept="image/*,audio/*" hidden />
-          <label class="icon-toggle" title="Web search">
-            <input type="checkbox" id="websearch" hidden />
-            <span class="icon">🌐</span>
-          </label>
+          <div class="tools-menu" id="tools-menu">
+            <button id="tools-toggle" title="Choose which tools the model may use" type="button">🧰</button>
+            <div class="tools-dropdown" id="tools-dropdown" hidden>
+              <div class="tools-dropdown-header">
+                <span>Tools</span>
+                <button id="tools-all" type="button">All</button>
+                <button id="tools-none" type="button">None</button>
+              </div>
+              <div id="tools-list" class="tools-list"></div>
+              <div class="tools-dropdown-footer" id="tools-limit">
+                <label for="tools-limit-input" class="tools-limit-label">Max tool rounds</label>
+                <input type="number" id="tools-limit-input" min="1" max="100" step="1" />
+              </div>
+            </div>
+          </div>
           <label class="icon-toggle" title="Deep thinking">
             <input type="checkbox" id="deepthinking" hidden />
             <span class="icon">🧠</span>

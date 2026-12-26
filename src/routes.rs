@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -22,15 +22,12 @@ use crate::context::{Context, ContextError, ContextStore};
 use crate::files::{FileError, FileStore};
 use crate::history::{HistoryError, HistoryStore};
 use crate::prompt::build_messages;
-use crate::search::SearchClient;
-
 /// Shared application state.
 #[derive(Clone)]
 pub struct AppState {
     pub config: Arc<Config>,
     pub albert: AlbertClient,
     pub agents: AgentState,
-    pub search: SearchClient,
     pub contexts: ContextStore,
     pub history: HistoryStore,
     /// Store of uploaded files (images, audio, ...) referenced by tools.
@@ -69,6 +66,8 @@ pub fn router(state: AppState) -> Router {
             delete(delete_checkpoint).post(restore_checkpoint),
         )
         .route("/api/tree", get(get_tree))
+        .route("/api/tools", get(list_tools))
+        .route("/api/usage", get(get_usage))
         .route("/api/upload", post(upload))
         .route("/uploads/{id}", get(get_upload))
         .fallback_service(
@@ -86,8 +85,6 @@ pub struct ChatBody {
     #[serde(default)]
     pub context: Option<String>,
     #[serde(default)]
-    pub web_search: bool,
-    #[serde(default)]
     pub temperature: Option<f32>,
     #[serde(default)]
     pub max_tokens: Option<u32>,
@@ -95,6 +92,15 @@ pub struct ChatBody {
     /// main model's prompt (multi-agent "deep thinking").
     #[serde(default)]
     pub deep_thinking: bool,
+    /// Names of the tools the model is allowed to call. `None` = all tools,
+    /// `Some([])` = no tools, `Some(names)` = only those tools.
+    #[serde(default)]
+    pub tools: Option<Vec<String>>,
+    /// Per-message override of the agent-loop tool-call limit. When `None`,
+    /// the server default (`MAX_TOOL_ITERATIONS`) is used. Clamped to
+    /// `1..=100` to keep the loop bounded.
+    #[serde(default)]
+    pub max_tool_iterations: Option<usize>,
     /// Folder this conversation belongs to. Defaults to "default".
     #[serde(default)]
     pub folder: String,
@@ -278,26 +284,7 @@ async fn chat(
         tracing::warn!("failed to auto-checkpoint before message: {e}");
     }
 
-    // Optional web search on the last user message.
-    let search_results = if body.web_search {
-        let query = body
-            .messages
-            .iter()
-            .rev()
-            .find(|m| m.role == "user")
-            .map(|m| m.content_text())
-            .unwrap_or_default();
-        match state.search.search(&query, 5).await {
-            Ok(results) => results,
-            Err(e) => {
-                tracing::warn!("web search failed: {e}");
-                Vec::new()
-            }
-        }
-    } else {
-        Vec::new()
-    };
-
+    // Load the user-selected context (system prompt fragment), if any.
     let context = state
         .contexts
         .get(body.context.as_deref().unwrap_or(""))
@@ -330,7 +317,6 @@ async fn chat(
     let messages = build_messages(
         body.messages,
         context.as_deref(),
-        &search_results,
         plan.as_deref(),
         folder_summary.as_deref(),
     );
@@ -358,13 +344,17 @@ async fn chat(
         messages
     };
 
+    // The tools the model may call. An empty selection means no tools are
+    // declared at all (the model cannot call any); `None` means all tools.
+    let tools = state.agents.tools.declarations_for(body.tools.as_deref());
+    let tools = if tools.is_empty() { None } else { Some(tools) };
     let request = ChatRequest {
         model: body.model.clone(),
         messages,
         temperature: body.temperature,
         max_tokens: body.max_tokens,
         stream: true,
-        tools: Some(state.agents.tools.declarations()),
+        tools,
     };
 
     // The agent loop runs in a spawned task and pushes SSE events through a
@@ -374,6 +364,12 @@ async fn chat(
     let loop_state = state.agents.clone();
     let loop_request = request.clone();
     let loop_model = body.model.clone();
+    // Per-message override of the tool-call limit, clamped to 1..=100 so the
+    // loop always stays bounded. Falls back to the server default.
+    let loop_max_iterations = body
+        .max_tool_iterations
+        .unwrap_or(state.config.max_tool_iterations)
+        .clamp(1, 100);
     let persist_state = state.clone();
     let persist_folder = folder_name.clone();
     let persist_conv = conversation_id.clone();
@@ -388,6 +384,7 @@ async fn chat(
             &loop_state,
             loop_request,
             loop_model,
+            loop_max_iterations,
             move |delta| {
                 let tx = tx_delta.clone();
                 let content = delta.to_string();
@@ -467,6 +464,211 @@ async fn chat(
     Sse::new(sse_stream)
         .keep_alive(KeepAlive::default())
         .into_response()
+}
+
+/// `GET /api/tools` — list the tools the model can call, with their
+/// descriptions and parameter schemas (used by the UI to let the user pick
+/// which tools are enabled), plus the configured agent-loop iteration limit.
+async fn list_tools(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = check_access(&state, &headers) {
+        return resp;
+    }
+    let tools: Vec<serde_json::Value> = state
+        .agents
+        .tools
+        .declarations()
+        .into_iter()
+        .map(|t| {
+            json!({
+                "name": t.function.name,
+                "description": t.function.description,
+                "parameters": t.function.parameters,
+            })
+        })
+        .collect();
+    Json(json!({
+        "data": tools,
+        "max_tool_iterations": state.config.max_tool_iterations,
+    }))
+    .into_response()
+}
+
+/// `GET /api/usage?days=30` — usage statistics for the current user.
+///
+/// Proxies the Albert API's `GET /v1/usage` (daily buckets with tokens, cost,
+/// requests and environmental impacts) and aggregates the buckets **per model**
+/// so the frontend can draw barplots. The Albert API only returns daily
+/// buckets, so we call it once per model to get the per-model breakdown.
+/// Pages through the API (100 buckets per page) so long periods work.
+async fn get_usage(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(params): Query<UsageQuery>,
+) -> Response {
+    if let Err(resp) = check_access(&state, &headers) {
+        return resp;
+    }
+
+    let days = params.days.unwrap_or(30).clamp(1, 3650);
+    let end_time = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let start_time = end_time - days as i64 * 86_400;
+
+    // Models the user is allowed to use (from the router).
+    let models = match state.albert.list_models().await {
+        Ok(models) => models,
+        Err(e) => return err_response(status_for_albert_error(&e), e.to_string()),
+    };
+
+    // Aggregate usage per model + daily time series (for the history chart).
+    let mut per_model: Vec<serde_json::Value> = Vec::new();
+    let mut totals = UsageTotals::default();
+    let mut series: std::collections::BTreeMap<i64, UsageTotals> = std::collections::BTreeMap::new();
+    for model in &models {
+        // Page through the API (100 buckets per page).
+        let mut buckets: Vec<crate::albert::UsageBucket> = Vec::new();
+        let mut offset: u64 = 0;
+        loop {
+            match state
+                .albert
+                .get_usage(start_time, end_time, Some(&model.id), offset)
+                .await
+            {
+                Ok(page) => {
+                    let n = page.len();
+                    buckets.extend(page);
+                    if n < 100 {
+                        break;
+                    }
+                    offset += n as u64;
+                }
+                Err(e) => {
+                    tracing::warn!("usage fetch failed for {}: {}", model.id, e);
+                    break;
+                }
+            }
+        }
+
+        let mut m = UsageTotals::default();
+        let mut first_start = i64::MAX;
+        let mut last_end = i64::MIN;
+        for b in &buckets {
+            m.prompt_tokens += b.prompt_tokens;
+            m.completion_tokens += b.completion_tokens;
+            m.total_tokens += b.total_tokens;
+            m.cost += b.cost;
+            m.requests += b.requests;
+            m.kwh += b.impacts.kwh;
+            m.kg_co2eq += b.impacts.kg_co2eq;
+            first_start = first_start.min(b.start_time);
+            last_end = last_end.max(b.end_time);
+
+            // Add to the daily series (keyed by day start).
+            let day = b.start_time / 86_400 * 86_400;
+            let entry = series.entry(day).or_default();
+            entry.prompt_tokens += b.prompt_tokens;
+            entry.completion_tokens += b.completion_tokens;
+            entry.total_tokens += b.total_tokens;
+            entry.cost += b.cost;
+            entry.requests += b.requests;
+            entry.kwh += b.impacts.kwh;
+            entry.kg_co2eq += b.impacts.kg_co2eq;
+        }
+        totals.prompt_tokens += m.prompt_tokens;
+        totals.completion_tokens += m.completion_tokens;
+        totals.total_tokens += m.total_tokens;
+        totals.cost += m.cost;
+        totals.requests += m.requests;
+        totals.kwh += m.kwh;
+        totals.kg_co2eq += m.kg_co2eq;
+        per_model.push(json!({
+            "model": model.id,
+            "prompt_tokens": m.prompt_tokens,
+            "completion_tokens": m.completion_tokens,
+            "total_tokens": m.total_tokens,
+            "cost": m.cost,
+            "requests": m.requests,
+            "kwh": m.kwh,
+            "kg_co2eq": m.kg_co2eq,
+            "first_usage": if first_start == i64::MAX { None } else { Some(first_start) },
+            "last_usage": if last_end == i64::MIN { None } else { Some(last_end) },
+        }));
+    }
+
+    // Rate limits per model (best effort — ignore failures).
+    let limits: Vec<serde_json::Value> = match state.albert.get_limits().await {
+        Ok(entries) => entries
+            .into_iter()
+            .map(|e| {
+                json!({
+                    "model": e.model,
+                    "limits": e.limits.into_iter().map(|l| json!({
+                        "type": l.limit_type,
+                        "value": l.value,
+                        "remaining": l.remaining,
+                    })).collect::<Vec<_>>(),
+                })
+            })
+            .collect(),
+        Err(e) => {
+            tracing::warn!("limits fetch failed: {}", e);
+            Vec::new()
+        }
+    };
+
+    // Daily series as a sorted array (for the history chart).
+    let series: Vec<serde_json::Value> = series
+        .into_iter()
+        .map(|(day, s)| {
+            json!({
+                "day": day,
+                "prompt_tokens": s.prompt_tokens,
+                "completion_tokens": s.completion_tokens,
+                "total_tokens": s.total_tokens,
+                "cost": s.cost,
+                "requests": s.requests,
+                "kwh": s.kwh,
+                "kg_co2eq": s.kg_co2eq,
+            })
+        })
+        .collect();
+
+    Json(json!({
+        "days": days,
+        "start_time": start_time,
+        "end_time": end_time,
+        "totals": {
+            "prompt_tokens": totals.prompt_tokens,
+            "completion_tokens": totals.completion_tokens,
+            "total_tokens": totals.total_tokens,
+            "cost": totals.cost,
+            "requests": totals.requests,
+            "kwh": totals.kwh,
+            "kg_co2eq": totals.kg_co2eq,
+        },
+        "per_model": per_model,
+        "series": series,
+        "limits": limits,
+    }))
+    .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct UsageQuery {
+    days: Option<u32>,
+}
+
+#[derive(Debug, Default)]
+struct UsageTotals {
+    prompt_tokens: u64,
+    completion_tokens: u64,
+    total_tokens: u64,
+    cost: f64,
+    requests: u64,
+    kwh: f64,
+    kg_co2eq: f64,
 }
 
 /// `GET /api/models` — list models available on the Albert API, with their

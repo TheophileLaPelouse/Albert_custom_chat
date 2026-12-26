@@ -14,6 +14,7 @@ use crate::albert::{
 use crate::config::Config;
 use crate::files::FileStore;
 use crate::history::Folder;
+use crate::search::SearchClient;
 use crate::tools::ToolContext;
 
 /// A model known to the pool, with its context window and cooldown state.
@@ -398,7 +399,10 @@ pub async fn accumulate_stream(
 }
 
 /// Run the agent loop: stream from the model; if it requests tool calls,
-/// execute them and feed the results back, up to `MAX_ITERATIONS` rounds.
+/// execute them and feed the results back, up to `state.config.max_tool_iterations`
+/// rounds. If the model still requests tools after the last round, one final
+/// stream WITHOUT tool declarations forces a plain-text answer, so the loop
+/// never fails just because the model kept calling tools.
 ///
 /// The callbacks let the caller stream progress to the browser (SSE events)
 /// without the loop knowing about the transport:
@@ -409,11 +413,16 @@ pub async fn accumulate_stream(
 /// All callbacks are async (returning a `BoxFuture`) so the caller can await
 /// channel sends instead of blocking the runtime thread.
 ///
+/// `max_iterations` bounds how many tool-call rounds the loop may run before
+/// it gives up and forces a plain-text answer.
+///
 /// Returns the final text answer and the usage reported by the last stream.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_agent_loop<F1, F2, F3, F4>(
     state: &AgentState,
     request: ChatRequest,
     preferred_model: String,
+    max_iterations: usize,
     mut on_delta: F1,
     mut on_thinking: F2,
     mut on_tool_call: F3,
@@ -425,7 +434,7 @@ where
     F3: FnMut(&ToolCall) -> BoxFuture<'static, ()> + Send + 'static,
     F4: FnMut(&str, bool, &str) -> BoxFuture<'static, ()> + Send + 'static,
 {
-    const MAX_ITERATIONS: usize = 8;
+    let max_iterations = max_iterations.max(1);
 
     let mut messages = request.messages;
     let mut loop_request = ChatRequest {
@@ -437,7 +446,7 @@ where
         stream: request.stream,
     };
 
-    for _ in 0..MAX_ITERATIONS {
+    for _ in 0..max_iterations {
         // Each round sends the full history so far (including the tool
         // results of previous rounds).
         loop_request.messages = messages.clone();
@@ -470,6 +479,7 @@ where
                         albert: &state.albert,
                         config: &state.config,
                         files: &state.files,
+                        search: &state.search,
                     },
                 )
                 .await;
@@ -477,18 +487,44 @@ where
                 Ok(text) => on_tool_result(&tc.function.name, true, text).await,
                 Err(e) => on_tool_result(&tc.function.name, false, e).await,
             }
+            // The tool result is fed back to the model. Errors are wrapped so
+            // the model knows the failure is recoverable: it should retry with
+            // different arguments, try another tool, or answer from what it
+            // already knows — never treat the error as the end of the task.
+            let content = match &result {
+                Ok(text) => text.clone(),
+                Err(e) => format!(
+                    "ERREUR du tool '{name}' (récupérable) : {e}\n\
+                     Le tool a échoué, mais la conversation continue. Vous pouvez :\n\
+                     - réessayer le tool avec des arguments corrigés (ex. une autre URL),\n\
+                     - utiliser un autre tool si pertinent,\n\
+                     - ou répondre directement à l'utilisateur avec ce que vous savez.\n\
+                     Ne présentez pas cette erreur comme une réponse finale : informez \
+                     l'utilisateur du problème et proposez une alternative.",
+                    name = tc.function.name,
+                ),
+            };
             messages.push(ChatMessage {
                 role: "tool".to_string(),
-                content: Some(Content::Text(result.unwrap_or_else(|e| e))),
+                content: Some(Content::Text(content)),
                 tool_calls: None,
                 tool_call_id: Some(tc.id.clone()),
             });
         }
     }
 
-    Err(AlbertError::Transport(
-        "max tool iterations reached".to_string(),
-    ))
+    // The model kept requesting tools after max_iterations rounds. Force a
+    // final plain-text answer by streaming once more WITHOUT tool
+    // declarations — the model cannot call tools it cannot see, so it must
+    // answer from the accumulated context. This turns a hard failure into a
+    // (possibly imperfect) answer the user can act on.
+    tracing::warn!("agent loop hit max_tool_iterations ({max_iterations}); forcing a final text answer");
+    loop_request.messages = messages;
+    loop_request.tools = None;
+    let stream =
+        stream_with_failover(state, loop_request.clone(), preferred_model.clone()).await?;
+    let (text, _, usage) = accumulate_stream(stream, &mut on_delta, &mut on_thinking).await?;
+    Ok((text, usage))
 }
 
 /// Parse a tool-call `arguments` string (JSON) into a value. Malformed JSON
@@ -567,6 +603,8 @@ pub struct AgentState {
     pub tools: Arc<crate::tools::ToolRegistry>,
     /// Store of uploaded files (referenced by tools like `describe_image`).
     pub files: Arc<FileStore>,
+    /// Web search + page fetching (used by the `search_web` / `fetch_url` tools).
+    pub search: SearchClient,
 }
 
 impl AgentState {
@@ -580,6 +618,7 @@ impl AgentState {
             capabilities: Arc::new(Mutex::new(HashMap::new())),
             tools: Arc::new(crate::tools::ToolRegistry::new()),
             files: Arc::new(FileStore::new("uploads")),
+            search: SearchClient::new(),
         }
     }
 
@@ -727,7 +766,9 @@ mod tests {
                 models: vec![],
                 thinking_model: "test".into(),
                 vision_model: "test".into(),
+                ocr_model: "test".into(),
                 max_context_ratio: 0.8,
+                max_tool_iterations: 20,
             }),
             model: "test".into(),
         };
@@ -755,7 +796,9 @@ mod tests {
                 models: vec![],
                 thinking_model: "test".into(),
                 vision_model: "test".into(),
+                ocr_model: "test".into(),
                 max_context_ratio: 0.8,
+                max_tool_iterations: 20,
             }),
             model: "test".into(),
         };
@@ -784,7 +827,9 @@ mod tests {
                 models: vec![],
                 thinking_model: "test".into(),
                 vision_model: "test".into(),
+                ocr_model: "test".into(),
                 max_context_ratio: 0.8,
+                max_tool_iterations: 20,
             }),
             model: "test".into(),
         };
@@ -810,7 +855,9 @@ mod tests {
                 models: vec![],
                 thinking_model: "test".into(),
                 vision_model: "test".into(),
+                ocr_model: "test".into(),
                 max_context_ratio: 0.8,
+                max_tool_iterations: 20,
             }),
             model: "test".into(),
         };

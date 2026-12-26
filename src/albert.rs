@@ -248,6 +248,62 @@ pub struct Usage {
     pub cost: Option<f64>,
 }
 
+/// Environmental impact of a request (energy in kWh, carbon in kgCO2eq).
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct EnvironmentalImpacts {
+    #[serde(default, rename = "kWh")]
+    pub kwh: f64,
+    #[serde(default, rename = "kgCO2eq")]
+    pub kg_co2eq: f64,
+}
+
+/// A daily usage bucket from `GET /v1/usage`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct UsageBucket {
+    pub start_time: i64,
+    pub end_time: i64,
+    #[serde(default)]
+    pub prompt_tokens: u64,
+    #[serde(default)]
+    pub completion_tokens: u64,
+    #[serde(default)]
+    pub total_tokens: u64,
+    #[serde(default)]
+    pub cost: f64,
+    #[serde(default)]
+    pub requests: u64,
+    #[serde(default)]
+    pub impacts: EnvironmentalImpacts,
+}
+
+/// Response of `GET /v1/usage` (list of daily usage buckets).
+#[derive(Debug, Clone, Deserialize)]
+pub struct UsagesResponse {
+    pub data: Vec<UsageBucket>,
+}
+
+/// A rate limit for one model (`GET /v1/limits`).
+#[derive(Debug, Clone, Deserialize)]
+pub struct LimitResponse {
+    #[serde(rename = "type")]
+    pub limit_type: String,
+    pub value: Option<u64>,
+    pub remaining: u64,
+}
+
+/// Limits of one model (`GET /v1/limits`).
+#[derive(Debug, Clone, Deserialize)]
+pub struct ModelLimitsResponse {
+    pub model: String,
+    pub limits: Vec<LimitResponse>,
+}
+
+/// Response of `GET /v1/limits`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct LimitsResponse {
+    pub data: Vec<ModelLimitsResponse>,
+}
+
 /// A model entry from `GET /v1/models`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelEntry {
@@ -374,6 +430,76 @@ impl AlbertClient {
         }
 
         let body: ModelsResponse = resp
+            .json()
+            .await
+            .map_err(|e| AlbertError::Transport(e.to_string()))?;
+        Ok(body.data)
+    }
+
+    /// Fetch daily usage buckets for the current user (`GET /v1/usage`).
+    ///
+    /// `start_time` / `end_time` are Unix timestamps (seconds). The API
+    /// returns one bucket per day, with token counts, cost, request count and
+    /// environmental impacts (kWh, kgCO2eq). Pass `model` to filter on a
+    /// specific router model name. The API caps each page at 100 buckets —
+    /// pass `offset` to page through longer periods.
+    pub async fn get_usage(
+        &self,
+        start_time: i64,
+        end_time: i64,
+        model: Option<&str>,
+        offset: u64,
+    ) -> Result<Vec<UsageBucket>, AlbertError> {
+        let mut query = vec![
+            ("start_time", start_time.to_string()),
+            ("end_time", end_time.to_string()),
+            ("limit", "100".to_string()),
+            ("offset", offset.to_string()),
+        ];
+        if let Some(model) = model {
+            query.push(("model", model.to_string()));
+        }
+        let resp = self
+            .http
+            .get(format!("{}/usage", self.base_url))
+            .bearer_auth(&self.api_key)
+            .query(&query)
+            .send()
+            .await
+            .map_err(|e| AlbertError::Transport(e.to_string()))?;
+
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(self
+                .map_error(status, resp.text().await.unwrap_or_default())
+                .await);
+        }
+
+        let body: UsagesResponse = resp
+            .json()
+            .await
+            .map_err(|e| AlbertError::Transport(e.to_string()))?;
+        Ok(body.data)
+    }
+
+    /// Fetch the current user's rate limits per model (`GET /v1/limits`).
+    pub async fn get_limits(&self) -> Result<Vec<ModelLimitsResponse>, AlbertError> {
+        let resp = self
+            .http
+            .get(format!("{}/limits", self.base_url))
+            .bearer_auth(&self.api_key)
+            .send()
+            .await
+            .map_err(|e| AlbertError::Transport(e.to_string()))?;
+
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(self
+                .map_error(status, resp.text().await.unwrap_or_default())
+                .await);
+        }
+
+        let body: LimitsResponse = resp
             .json()
             .await
             .map_err(|e| AlbertError::Transport(e.to_string()))?;
