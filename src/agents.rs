@@ -13,7 +13,7 @@ use crate::albert::{
 };
 use crate::config::Config;
 use crate::files::FileStore;
-use crate::history::Folder;
+use crate::history::{Folder, ToolExecution};
 use crate::search::SearchClient;
 use crate::tools::ToolContext;
 
@@ -408,7 +408,8 @@ pub async fn accumulate_stream(
 /// without the loop knowing about the transport:
 /// - `on_delta` / `on_thinking`: text / reasoning fragments as they arrive.
 /// - `on_tool_call`: a tool call the model requested (before execution).
-/// - `on_tool_result`: the outcome of a tool execution (name, ok, summary).
+/// - `on_tool_result`: the outcome of a tool execution (name, ok, arguments,
+///   summary).
 ///
 /// All callbacks are async (returning a `BoxFuture`) so the caller can await
 /// channel sends instead of blocking the runtime thread.
@@ -416,7 +417,9 @@ pub async fn accumulate_stream(
 /// `max_iterations` bounds how many tool-call rounds the loop may run before
 /// it gives up and forces a plain-text answer.
 ///
-/// Returns the final text answer and the usage reported by the last stream.
+/// Returns the final text answer, the usage reported by the last stream, and
+/// the list of tool executions (arguments + results) that happened along the
+/// way — used to persist a debug trace of the conversation.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_agent_loop<F1, F2, F3, F4>(
     state: &AgentState,
@@ -427,12 +430,12 @@ pub async fn run_agent_loop<F1, F2, F3, F4>(
     mut on_thinking: F2,
     mut on_tool_call: F3,
     mut on_tool_result: F4,
-) -> Result<(String, Option<Usage>), AlbertError>
+) -> Result<(String, Option<Usage>, Vec<ToolExecution>), AlbertError>
 where
     F1: FnMut(&str) -> BoxFuture<'static, ()> + Send + 'static,
     F2: FnMut(&str) -> BoxFuture<'static, ()> + Send + 'static,
     F3: FnMut(&ToolCall) -> BoxFuture<'static, ()> + Send + 'static,
-    F4: FnMut(&str, bool, &str) -> BoxFuture<'static, ()> + Send + 'static,
+    F4: FnMut(&str, bool, &str, &str) -> BoxFuture<'static, ()> + Send + 'static,
 {
     let max_iterations = max_iterations.max(1);
 
@@ -446,6 +449,10 @@ where
         stream: request.stream,
     };
 
+    // Every tool execution (arguments + result) is recorded so the caller can
+    // persist a debug trace of what happened.
+    let mut executions: Vec<ToolExecution> = Vec::new();
+
     for _ in 0..max_iterations {
         // Each round sends the full history so far (including the tool
         // results of previous rounds).
@@ -456,7 +463,7 @@ where
             accumulate_stream(stream, &mut on_delta, &mut on_thinking).await?;
 
         if tool_calls.is_empty() {
-            return Ok((text, usage));
+            return Ok((text, usage, executions));
         }
 
         // The assistant message with the tool calls must be fed back so the
@@ -484,9 +491,26 @@ where
                 )
                 .await;
             match &result {
-                Ok(text) => on_tool_result(&tc.function.name, true, text).await,
-                Err(e) => on_tool_result(&tc.function.name, false, e).await,
+                Ok(text) => on_tool_result(&tc.function.name, true, &tc.function.arguments, text).await,
+                Err(e) => on_tool_result(&tc.function.name, false, &tc.function.arguments, e).await,
             }
+            // Record the execution for the debug trace. `assistant_index` is
+            // filled in by the caller (routes.rs), which knows where the
+            // assistant reply lands in the persisted conversation.
+            executions.push(ToolExecution {
+                name: tc.function.name.clone(),
+                arguments: tc.function.arguments.clone(),
+                ok: result.is_ok(),
+                result: result.clone().unwrap_or_else(|e| e),
+                created_at: format!(
+                    "{}",
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0)
+                ),
+                assistant_index: None,
+            });
             // The tool result is fed back to the model. Errors are wrapped so
             // the model knows the failure is recoverable: it should retry with
             // different arguments, try another tool, or answer from what it
@@ -524,7 +548,7 @@ where
     let stream =
         stream_with_failover(state, loop_request.clone(), preferred_model.clone()).await?;
     let (text, _, usage) = accumulate_stream(stream, &mut on_delta, &mut on_thinking).await?;
-    Ok((text, usage))
+    Ok((text, usage, executions))
 }
 
 /// Parse a tool-call `arguments` string (JSON) into a value. Malformed JSON

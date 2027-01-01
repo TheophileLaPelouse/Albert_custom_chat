@@ -30,6 +30,28 @@ pub struct Checkpoint {
     pub message_index: Option<usize>,
 }
 
+/// A single tool execution: the arguments the model sent (e.g. the search
+/// query) and the result that came back. Kept so the user can inspect what
+/// happened during a conversation (debugging).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ToolExecution {
+    /// Tool name (e.g. "search_web").
+    pub name: String,
+    /// The exact arguments the model sent, as a JSON string.
+    pub arguments: String,
+    /// Whether the execution succeeded.
+    pub ok: bool,
+    /// The full result text (search results, error message, ...).
+    pub result: String,
+    /// Unix timestamp (seconds) when the tool ran.
+    pub created_at: String,
+    /// Index (into the conversation's `messages`) of the assistant message
+    /// this execution belongs to — the reply that was being generated when
+    /// the tool ran. `None` when the reply was never persisted (e.g. empty).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assistant_index: Option<usize>,
+}
+
 /// A single conversation within a folder.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Conversation {
@@ -39,6 +61,9 @@ pub struct Conversation {
     /// Checkpoints for this conversation, newest first.
     #[serde(default)]
     pub checkpoints: Vec<Checkpoint>,
+    /// Tool executions that happened in this conversation, in order.
+    #[serde(default)]
+    pub tool_executions: Vec<ToolExecution>,
 }
 
 /// Rolling summary of a folder's conversations, produced by the cheap model.
@@ -92,6 +117,7 @@ impl Folder {
             created_at,
             messages,
             checkpoints: Vec::new(),
+            tool_executions: Vec::new(),
         });
         self.conversations.last().expect("just pushed")
     }
@@ -121,6 +147,21 @@ impl Folder {
             .find(|c| c.id == conversation_id)
         {
             c.messages.push(message);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Record a tool execution in a conversation. Returns `false` when the
+    /// conversation does not exist.
+    pub fn add_tool_execution(
+        &mut self,
+        conversation_id: &str,
+        execution: ToolExecution,
+    ) -> bool {
+        if let Some(c) = self.conversations.iter_mut().find(|c| c.id == conversation_id) {
+            c.tool_executions.push(execution);
             true
         } else {
             false
@@ -332,6 +373,23 @@ impl HistoryStore {
         let _guard = self.lock_guard()?;
         let mut folder = self.get_unlocked(folder_name)?;
         let ok = folder.append_message(conversation_id, message);
+        if ok {
+            self.save_unlocked(&folder)?;
+        }
+        Ok(ok)
+    }
+
+    /// Record a tool execution in a conversation, persisting the change.
+    /// Returns `false` when the folder or conversation does not exist.
+    pub fn add_tool_execution(
+        &self,
+        folder_name: &str,
+        conversation_id: &str,
+        execution: ToolExecution,
+    ) -> Result<bool, HistoryError> {
+        let _guard = self.lock_guard()?;
+        let mut folder = self.get_unlocked(folder_name)?;
+        let ok = folder.add_tool_execution(conversation_id, execution);
         if ok {
             self.save_unlocked(&folder)?;
         }

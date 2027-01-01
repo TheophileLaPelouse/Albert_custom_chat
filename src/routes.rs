@@ -120,8 +120,15 @@ enum SseEvent {
     Thinking { content: String },
     /// The model requested a tool execution (before it runs).
     ToolCall { name: String, arguments: String },
-    /// The outcome of a tool execution.
-    ToolResult { name: String, ok: bool, summary: String },
+    /// The outcome of a tool execution. `arguments` is the exact JSON the
+    /// model sent (so the UI can show what was requested, e.g. the search
+    /// query); `summary` is the (possibly truncated) result text.
+    ToolResult {
+        name: String,
+        ok: bool,
+        arguments: String,
+        summary: String,
+    },
     /// The final usage summary, plus the conversation id (set on the first
     /// message of a new conversation).
     Done {
@@ -314,6 +321,12 @@ async fn chat(
         None
     };
 
+    // Where the assistant reply will land in the persisted conversation: right
+    // after the messages the client sent. Tool executions are tagged with this
+    // index so the UI can attach them to the reply that triggered them. Must be
+    // computed before `body.messages` is moved into `build_messages`.
+    let persist_assistant_index = body.messages.len();
+
     let messages = build_messages(
         body.messages,
         context.as_deref(),
@@ -407,19 +420,40 @@ async fn chat(
                     let _ = tx.send(SseEvent::ToolCall { name, arguments }).await;
                 })
             },
-            move |name, ok, summary| {
+            move |name, ok, arguments, summary| {
                 let tx = tx_result.clone();
                 let name = name.to_string();
+                let arguments = arguments.to_string();
                 let summary = summary.to_string();
                 Box::pin(async move {
-                    let _ = tx.send(SseEvent::ToolResult { name, ok, summary }).await;
+                    let _ = tx
+                        .send(SseEvent::ToolResult {
+                            name,
+                            ok,
+                            arguments,
+                            summary,
+                        })
+                        .await;
                 })
             },
         )
         .await;
 
         match result {
-            Ok((text, usage)) => {
+            Ok((text, usage, executions)) => {
+                // Persist the tool executions (debug trace) so the user can
+                // inspect what happened during the conversation. Each one is
+                // tagged with the index of the assistant reply it belongs to.
+                for mut exec in executions {
+                    exec.assistant_index = Some(persist_assistant_index);
+                    if let Err(e) = persist_state.history.add_tool_execution(
+                        &persist_folder,
+                        &persist_conv,
+                        exec,
+                    ) {
+                        tracing::warn!("failed to persist tool execution: {e}");
+                    }
+                }
                 // Persist the assistant reply once the loop finishes.
                 if !text.is_empty()
                     && let Err(e) = persist_state.history.append_message(

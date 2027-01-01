@@ -118,6 +118,20 @@
     </div>
   </dialog>
 
+  <dialog id="tool-dialog" class="tool-dialog">
+    <div class="context-form">
+      <h2 id="tool-dialog-title">Tool execution</h2>
+      <div class="tool-dialog-meta" id="tool-dialog-meta"></div>
+      <label for="tool-dialog-args">Arguments (requête envoyée au tool)</label>
+      <pre id="tool-dialog-args" class="tool-dialog-pre"></pre>
+      <label for="tool-dialog-result">Résultat (réponse du tool)</label>
+      <pre id="tool-dialog-result" class="tool-dialog-pre"></pre>
+      <div class="dialog-actions">
+        <button value="cancel" id="tool-dialog-cancel" class="primary">Close</button>
+      </div>
+    </div>
+  </dialog>
+
   <link rel="stylesheet" href="vendor/katex/katex.min.css">
   <script src="vendor/marked.min.js"></script>
   <script src="vendor/mermaid.min.js"></script>

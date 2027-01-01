@@ -948,6 +948,66 @@ dialog::backdrop { background: rgba(0,0,0,0.6); }
   color: var(--accent-2);
 }
 
+/* Tool lines are clickable: they open a dialog with the full arguments and
+   result of the execution (debug view). */
+.tool-status-line.clickable {
+  cursor: pointer;
+  border-radius: 4px;
+  padding: 1px 4px;
+  margin: 0 -4px;
+}
+
+.tool-status-line.clickable:hover {
+  background: rgba(79, 140, 255, 0.12);
+  text-decoration: underline;
+}
+
+/* Tool execution detail dialog */
+.tool-dialog {
+  width: min(720px, 94vw);
+}
+
+.tool-dialog-meta {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  font-size: 12px;
+  color: var(--muted);
+  margin-bottom: 4px;
+}
+
+.tool-dialog-meta .tool-dialog-status {
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-weight: 600;
+}
+
+.tool-dialog-meta .tool-dialog-status.ok {
+  background: rgba(46, 160, 67, 0.15);
+  color: #3fb950;
+}
+
+.tool-dialog-meta .tool-dialog-status.err {
+  background: rgba(229, 83, 75, 0.15);
+  color: var(--error-text);
+}
+
+.tool-dialog-pre {
+  background: var(--pre-bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px 12px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 40vh;
+  overflow: auto;
+  margin: 0 0 12px;
+  color: var(--text);
+}
+
 @media (max-width: 640px) {
   .tool-status { max-width: 92%; }
 }

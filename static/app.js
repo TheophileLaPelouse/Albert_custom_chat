@@ -25,6 +25,10 @@ const state = {
   // generation is aborted and a new one starts with the clarification
   // appended. This flag tells the abort handler not to treat it as a stop.
   steering: false,
+  // Tool executions of the active conversation (debug trace). Each entry:
+  // {name, arguments, ok, result, created_at, assistant_index}. Populated
+  // when a conversation is loaded; appended live while streaming.
+  toolExecutions: [],
 };
 
 // ---------- DOM helpers ----------
@@ -55,6 +59,11 @@ const jumpLatestBtn = $("#jump-latest");
 const checkpointsBtn = $("#checkpoints");
 const checkpointDialog = $("#checkpoint-dialog");
 const checkpointList = $("#checkpoint-list");
+const toolDialog = $("#tool-dialog");
+const toolDialogTitle = $("#tool-dialog-title");
+const toolDialogMeta = $("#tool-dialog-meta");
+const toolDialogArgs = $("#tool-dialog-args");
+const toolDialogResult = $("#tool-dialog-result");
 
 // ---------- Auto-scroll ----------
 // While streaming, the chat only auto-scrolls when the user is already at (or
@@ -409,6 +418,80 @@ function truncate(s, max) {
   return s.length > max ? s.slice(0, max) + "…" : s;
 }
 
+// ---------- Tool execution details (debug view) ----------
+// Open a dialog showing the exact arguments the model sent to a tool and the
+// full result that came back. `exec` is a ToolExecution:
+// {name, arguments, ok, result, created_at}.
+function openToolDialog(exec) {
+  if (!toolDialog) return;
+  toolDialogTitle.textContent = `🔧 ${exec.name}`;
+  toolDialogMeta.innerHTML = "";
+  const status = document.createElement("span");
+  status.className = `tool-dialog-status ${exec.ok ? "ok" : "err"}`;
+  status.textContent = exec.ok ? "✅ succès" : "⚠️ échec";
+  toolDialogMeta.appendChild(status);
+  if (exec.created_at) {
+    const time = document.createElement("span");
+    time.className = "tool-dialog-time";
+    const ts = Number(exec.created_at) * 1000;
+    time.textContent = Number.isFinite(ts) && ts > 0
+      ? new Date(ts).toLocaleString()
+      : exec.created_at;
+    toolDialogMeta.appendChild(time);
+  }
+  // Pretty-print the arguments JSON when possible.
+  let argsText = exec.arguments || "";
+  try {
+    argsText = JSON.stringify(JSON.parse(argsText), null, 2);
+  } catch (_) { /* keep raw */ }
+  toolDialogArgs.textContent = argsText;
+  toolDialogResult.textContent = exec.result || "(no result)";
+  toolDialog.showModal();
+}
+
+// Render the tool executions attached to a persisted assistant message (the
+// i-th assistant message in `state.history`). Called after a conversation is
+// loaded so past tool activity is visible and inspectable.
+function renderPersistedToolExecutions() {
+  // Group executions by the assistant message index they belong to.
+  const byIndex = new Map();
+  for (const exec of state.toolExecutions || []) {
+    if (exec.assistant_index == null) continue;
+    if (!byIndex.has(exec.assistant_index)) byIndex.set(exec.assistant_index, []);
+    byIndex.get(exec.assistant_index).push(exec);
+  }
+  // Walk the DOM assistant messages in order; the i-th one corresponds to the
+  // i-th assistant message in history.
+  const assistantWraps = [...chatEl.querySelectorAll(".message.assistant")];
+  let assistantIdx = -1;
+  for (const wrap of assistantWraps) {
+    assistantIdx += 1;
+    let histIdx = -1;
+    let seen = -1;
+    for (let i = 0; i < state.history.length; i++) {
+      if (state.history[i].role === "assistant") {
+        seen += 1;
+        if (seen === assistantIdx) { histIdx = i; break; }
+      }
+    }
+    const execs = byIndex.get(histIdx);
+    if (!execs || !execs.length) continue;
+    const status = document.createElement("div");
+    status.className = "tool-status";
+    for (const exec of execs) {
+      const line = document.createElement("div");
+      line.className = "tool-status-line clickable";
+      const icon = exec.ok ? "✅" : "⚠️";
+      const args = summarizeToolArgs(exec.name, exec.arguments);
+      line.textContent = `${icon} ${exec.name}${args ? `(${args})` : ""}`;
+      line.title = "Click to see the full arguments and result";
+      line.addEventListener("click", () => openToolDialog(exec));
+      status.appendChild(line);
+    }
+    wrap.insertBefore(status, wrap.firstChild);
+  }
+}
+
 // Build a short human-readable summary of a tool call's arguments, e.g.
 // `search_web(query="météo Paris", limit=5)`. Unknown tools fall back to the
 // raw JSON. Returns "" when there is nothing useful to show.
@@ -549,6 +632,7 @@ async function sendMessage(steer = false) {
   autoScrollEnabled = true;
   addMessage("user", userContent);
   inputEl.value = "";
+  resetHistoryNav();
   clearAttachments();
   autoResize();
 
@@ -597,8 +681,13 @@ async function sendMessage(steer = false) {
   // Tool activity: a small status line shown above the reply while the model
   // calls tools (e.g. describe_image). Created lazily on the first tool event.
   // Each tool call gets its own line so the user can see the full sequence.
+  // Lines are clickable: they open a dialog with the exact arguments and the
+  // full result (debug view).
   let toolStatus = null;
   let toolLines = [];
+  // Executions recorded live during this stream (arguments + results), kept
+  // in sync with `state.toolExecutions` so the debug trace survives reloads.
+  const liveExecutions = [];
   const ensureToolStatus = () => {
     if (toolStatus) return toolStatus;
     toolStatus = document.createElement("div");
@@ -687,6 +776,20 @@ async function sendMessage(steer = false) {
             const icon = parsed.ok ? "✅" : "⚠️";
             const summary = (parsed.summary || "").trim();
             line.textContent = `${icon} ${parsed.name}${summary ? ` — ${truncate(summary, 120)}` : ""}`;
+            // Make the line clickable: it opens a dialog with the exact
+            // arguments and the full result (debug view).
+            const exec = {
+              name: parsed.name,
+              arguments: parsed.arguments || "",
+              ok: !!parsed.ok,
+              result: parsed.summary || "",
+              created_at: String(Math.floor(Date.now() / 1000)),
+              assistant_index: null, // filled in when the reply is persisted
+            };
+            liveExecutions.push(exec);
+            line.classList.add("clickable");
+            line.title = "Click to see the full arguments and result";
+            line.addEventListener("click", () => openToolDialog(exec));
             if (autoScrollEnabled) scrollToBottom();
             updateJumpLatest();
           } else if (parsed.type === "done") {
@@ -711,6 +814,11 @@ async function sendMessage(steer = false) {
       assistant.wrap.appendChild(meta);
     }
     state.history.push({ role: "assistant", content: full });
+    // The assistant reply just landed at the end of the history; tag the live
+    // tool executions with its index so they survive a reload.
+    const assistantIndex = state.history.length - 1;
+    for (const exec of liveExecutions) exec.assistant_index = assistantIndex;
+    state.toolExecutions.push(...liveExecutions);
     refreshTree();
     // The server auto-creates a checkpoint before each user message; reload
     // so the 📌 icon appears above the message we just sent.
@@ -997,9 +1105,12 @@ async function openConversation(folderName, convId) {
     state.folder = folderName;
     state.conversationId = convId;
     state.history = conv.messages || [];
+    state.toolExecutions = conv.tool_executions || [];
+    resetHistoryNav();
     localStorage.setItem("folder", folderName);
     clearChat();
     for (const m of state.history) addMessage(m.role, m.content);
+    renderPersistedToolExecutions();
     highlightActive();
     loadCheckpoints();
   } catch (e) {
@@ -1012,6 +1123,8 @@ async function switchFolder(name) {
   state.conversationId = null;
   state.history = [];
   state.checkpoints = [];
+  state.toolExecutions = [];
+  resetHistoryNav();
   clearChat();
   localStorage.setItem("folder", name);
   try {
@@ -1023,7 +1136,9 @@ async function switchFolder(name) {
       const last = convs[convs.length - 1];
       state.conversationId = last.id;
       state.history = last.messages || [];
+      state.toolExecutions = last.tool_executions || [];
       for (const m of state.history) addMessage(m.role, m.content);
+      renderPersistedToolExecutions();
       loadCheckpoints();
     }
   } catch (e) {
@@ -1041,6 +1156,8 @@ function newChat() {
   state.conversationId = null;
   state.history = [];
   state.checkpoints = [];
+  state.toolExecutions = [];
+  resetHistoryNav();
   clearChat();
   highlightActive();
   inputEl.focus();
@@ -1055,6 +1172,8 @@ async function deleteConversation(folderName, convId) {
     if (state.folder === folderName && state.conversationId === convId) {
       state.conversationId = null;
       state.history = [];
+      state.toolExecutions = [];
+      resetHistoryNav();
       clearChat();
     }
     await loadFolders();
@@ -1155,8 +1274,11 @@ async function restoreCheckpoint(ckId) {
     const conv = (folder.conversations || []).find((c) => c.id === state.conversationId);
     if (conv) {
       state.history = conv.messages || [];
+      state.toolExecutions = conv.tool_executions || [];
+      resetHistoryNav();
       clearChat();
       for (const m of state.history) addMessage(m.role, m.content);
+      renderPersistedToolExecutions();
     }
     checkpointDialog.close();
     await loadCheckpoints();
@@ -1257,6 +1379,71 @@ async function deleteContextFromDialog() {
 function autoResize() {
   inputEl.style.height = "auto";
   inputEl.style.height = Math.min(inputEl.scrollHeight, 160) + "px";
+}
+
+// ---------- History navigation (↑/↓, like a terminal) ----------
+// ArrowUp/ArrowDown in the composer walk through the user messages of the
+// active conversation, like shell history. `navIndex` is the current position
+// (null = not navigating); `inputDraft` holds whatever was typed when
+// navigation started, restored when reaching the end of the history.
+let navIndex = null;
+let inputDraft = null;
+let suppressNavReset = false;
+
+// Extract the reusable text of a user message. Simple string content is
+// returned as-is; multimodal content (parts) is flattened to text, dropping
+// image file references (`[Fichier: ...]`) but keeping audio transcriptions.
+function userMessageText(msg) {
+  if (typeof msg.content === "string") return msg.content;
+  if (Array.isArray(msg.content)) {
+    return msg.content
+      .filter((p) => p && p.type === "text" && typeof p.text === "string")
+      .map((p) => p.text)
+      .filter((t) => !t.startsWith("[Fichier:"))
+      .join("\n")
+      .trim();
+  }
+  return "";
+}
+
+// The user messages (text only) of the active conversation, oldest first.
+function historyUserMessages() {
+  return state.history.filter((m) => m.role === "user").map(userMessageText).filter(Boolean);
+}
+
+function resetHistoryNav() {
+  navIndex = null;
+  inputDraft = null;
+}
+
+// Walk the user-message history. dir = -1 (ArrowUp) or +1 (ArrowDown).
+function navigateHistory(dir) {
+  const msgs = historyUserMessages();
+  if (!msgs.length) return;
+  if (navIndex === null) {
+    // Start navigating: save whatever is currently typed.
+    inputDraft = inputEl.value;
+    navIndex = msgs.length; // position just past the most recent message
+  }
+  navIndex += dir;
+  if (navIndex < 0) navIndex = 0;
+  if (navIndex > msgs.length) navIndex = msgs.length;
+  suppressNavReset = true;
+  inputEl.value = navIndex === msgs.length ? (inputDraft || "") : msgs[navIndex];
+  suppressNavReset = false;
+  // Move the caret to the end and resize the textarea.
+  inputEl.setSelectionRange(inputEl.value.length, inputEl.value.length);
+  autoResize();
+}
+
+function isCaretOnFirstLine() {
+  const pos = inputEl.selectionStart;
+  return pos === 0 || inputEl.value.slice(0, pos).indexOf("\n") === -1;
+}
+
+function isCaretOnLastLine() {
+  const pos = inputEl.selectionEnd;
+  return pos === inputEl.value.length || inputEl.value.slice(pos).indexOf("\n") === -1;
 }
 
 // ---------- Sidebar resizer ----------
@@ -1454,11 +1641,30 @@ function init() {
       } else {
         sendMessage();
       }
+      return;
+    }
+    // ↑/↓ walk through the user-message history of this conversation, like a
+    // terminal. Only when the caret is on the first/last line, so multiline
+    // editing still works.
+    if (e.key === "ArrowUp" && isCaretOnFirstLine()) {
+      e.preventDefault();
+      navigateHistory(-1);
+    } else if (e.key === "ArrowDown" && isCaretOnLastLine()) {
+      e.preventDefault();
+      navigateHistory(1);
     }
   });
-  inputEl.addEventListener("input", autoResize);
+  inputEl.addEventListener("input", () => {
+    autoResize();
+    // Typing (as opposed to a programmatic history navigation) exits history
+    // mode so the next ↑ starts from the most recent message again.
+    if (!suppressNavReset) resetHistoryNav();
+  });
   checkpointsBtn.addEventListener("click", openCheckpointDialog);
   $("#checkpoint-cancel").addEventListener("click", () => checkpointDialog.close());
+  if (toolDialog) {
+    $("#tool-dialog-cancel").addEventListener("click", () => toolDialog.close());
+  }
 
   modelSel.addEventListener("change", () => {
     localStorage.setItem("model", modelSel.value);

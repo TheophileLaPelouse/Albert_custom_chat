@@ -44,7 +44,7 @@ main.rs — wires everything into AppState, starts server
 | `src/routes.rs` | ~900 lines | All HTTP handlers, `AppState` (27), `router()` (37), `ChatBody` (65), `chat()` (134), `list_tools` (447), `models()` (470, includes capabilities), `get_usage` (505, proxies Albert `/v1/usage` + `/v1/limits`, aggregates per model), `upload()` (508, image/audio), folder/tree handlers (538–674), `check_access` (685), error→status mappers (708–734) |
 | `src/agents.rs` | ~620 lines | `ModelPool` (26), `ThinkingAgent` (102), `estimate_tokens` (149), `compact_history` (166), `draft_plan` (219), `summarize_folder` (254), `run_agent_loop` (414, tool error recovery), `AgentState` (560, `capabilities` map, `set_capabilities`) |
 | `src/albert.rs` | ~620 lines | API types: `Content` (18, enum Text/Parts), `ContentPart` (59, text/image_url), `ImageUrl` (70), `ChatMessage` (91), `ChatRequest` (19), `ChatChunk` (32), `Delta` (49), `Usage` (84), `EnvironmentalImpacts` (255, kWh/kgCO2eq), `UsageBucket` (262), `UsagesResponse` (277), `LimitResponse` (283), `ModelLimitsResponse` (291), `LimitsResponse` (298), `ModelEntry` (93), `ModelCapabilities` (199), `ModelWithCapabilities` (214), `Transcription` (223), `AlbertError` (115), `AlbertClient` (147, incl. `get_usage` ~line 430 and `get_limits` ~line 477), `probe_vision` (416), `transcribe_audio` (466) |
-| `src/history.rs` | ~380 lines | `Conversation` (10), `FolderSummary` (21), `Folder` (28), `HistoryStore` (144), `HistoryError` (121) |
+| `src/history.rs` | ~380 lines | `Conversation` (10), `FolderSummary` (21), `Folder` (28), `HistoryStore` (144), `HistoryError` (121), `ToolExecution` (debug trace of tool calls) |
 | `src/prompt.rs` | ~130 lines | `build_system_message` (13), `build_messages` (62) |
 | `src/context.rs` | ~130 lines | `Context` (6), `ContextStore` (38), `DEFAULT_CONTEXT` (112) |
 | `src/search.rs` | ~430 lines | `SearchClient` (13), `parse_results` (107), `parse_instant_answer` (182), `fetch_page` (web page reading + SSRF guard) |
@@ -99,6 +99,7 @@ main.rs — wires everything into AppState, starts server
 | Change stop-generation behavior | `static/app.js` | `sendMessage()` (269), `setBusy()` (~290), send-button click handler in `init()` (~825) |
 | Change model capability badges / upload availability | `static/app.js` | `capabilityBadges()` (200), `loadModels()` (209), `updateUploadAvailability()` (235) |
 | Change file attachments (image/audio) | `static/app.js` | `renderAttachments()` (434), `clearAttachments()` (472), `handleFile()` (478); composer HTML in `index.html` |
+| Change tool-execution debug view (arguments + result dialog) | `static/app.js` + `static/index.html` + `static/style.css` | `openToolDialog()` (425), `renderPersistedToolExecutions()` (455), `summarizeToolArgs()` (498), `state.toolExecutions`; `#tool-dialog` in index.html; `.tool-dialog*`/`.tool-status*` in style.css |
 
 ## Conventions (follow these when editing)
 
@@ -128,6 +129,18 @@ main.rs — wires everything into AppState, starts server
   limit can be overridden per message via `max_tool_iterations` in the chat body (clamped to
   1..=100); the 🧰 menu exposes it as an editable "Max tool rounds" number input (persisted in
   localStorage).
+- **Tool execution debug trace**: every tool execution (name, exact JSON arguments the model
+  sent, ok flag, full result text, timestamp) is recorded in `ToolExecution` (history.rs) and
+  persisted on the conversation as `tool_executions` (via `HistoryStore::add_tool_execution`,
+  called from `chat()` in routes.rs). `run_agent_loop` (agents.rs) returns the executions list;
+  routes.rs tags each with `assistant_index` (the index of the assistant reply that triggered
+  it, computed from `body.messages.len()` BEFORE `build_messages` moves the vec). The SSE
+  `tool_result` event carries `{name, ok, arguments, summary}` so the live UI can show the
+  exact request. In the frontend, tool lines are clickable (`.tool-status-line.clickable`) and
+  open `#tool-dialog` (`openToolDialog()` in app.js) showing the pretty-printed arguments and
+  the full result — a debug view of what was sent to the tool and what came back. Persisted
+  executions are re-attached to their assistant message on load by
+  `renderPersistedToolExecutions()` (groups `state.toolExecutions` by `assistant_index`).
 - **Inner thinking**: `reasoning` deltas from the model are ALWAYS streamed as `thinking` SSE
   events (no `show_thinking` toggle — removed). The frontend shows the thinking block live while
   streaming, then collapses it to a small 💭 icon (`collapseThinking()` in `app.js`); clicking it
