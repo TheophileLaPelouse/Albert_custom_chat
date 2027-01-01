@@ -7,6 +7,21 @@ use serde_json::Value;
 
 use crate::config::Config;
 
+/// Remove the persisted `reasoning` field from every message in a request
+/// body before it is sent to the model. The reasoning is stored locally so
+/// the thinking block survives a reload, but OpenAI-compatible endpoints
+/// reject unknown message fields — the model must never see it.
+fn strip_reasoning(body: &mut Value) {
+    let Some(messages) = body.get_mut("messages").and_then(|m| m.as_array_mut()) else {
+        return;
+    };
+    for msg in messages {
+        if let Some(obj) = msg.as_object_mut() {
+            obj.remove("reasoning");
+        }
+    }
+}
+
 /// The content of a chat message.
 ///
 /// OpenAI-compatible: either a plain string, or a list of content parts
@@ -103,6 +118,11 @@ pub struct ChatMessage {
     /// Id of the tool call this message answers (only on `role == "tool"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
+    /// Chain-of-thought / reasoning text emitted by the model before the
+    /// visible answer (only on `role == "assistant"`). Persisted so the
+    /// thinking block survives a reload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<String>,
 }
 
 impl ChatMessage {
@@ -518,6 +538,7 @@ impl AlbertClient {
         let mut body =
             serde_json::to_value(&request).map_err(|e| AlbertError::Transport(e.to_string()))?;
         body["stream"] = Value::Bool(true);
+        strip_reasoning(&mut body);
 
         let resp = self
             .http
@@ -592,6 +613,7 @@ impl AlbertClient {
         let mut body =
             serde_json::to_value(&request).map_err(|e| AlbertError::Transport(e.to_string()))?;
         body["stream"] = Value::Bool(false);
+        strip_reasoning(&mut body);
 
         let resp = self
             .http
@@ -643,6 +665,7 @@ impl AlbertClient {
                 ])),
                 tool_calls: None,
                 tool_call_id: None,
+                reasoning: None,
             }],
             temperature: Some(0.0),
             max_tokens: Some(32),
@@ -687,6 +710,7 @@ impl AlbertClient {
                 ),
                 tool_calls: None,
                 tool_call_id: None,
+                reasoning: None,
             }],
             temperature: Some(0.0),
             max_tokens: Some(64),

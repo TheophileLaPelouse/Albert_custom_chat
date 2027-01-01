@@ -440,7 +440,7 @@ async fn chat(
         .await;
 
         match result {
-            Ok((text, usage, executions)) => {
+            Ok((text, reasoning, usage, executions)) => {
                 // Persist the tool executions (debug trace) so the user can
                 // inspect what happened during the conversation. Each one is
                 // tagged with the index of the assistant reply it belongs to.
@@ -454,7 +454,9 @@ async fn chat(
                         tracing::warn!("failed to persist tool execution: {e}");
                     }
                 }
-                // Persist the assistant reply once the loop finishes.
+                // Persist the assistant reply once the loop finishes. The
+                // chain-of-thought is stored on the message so the thinking
+                // block survives a reload.
                 if !text.is_empty()
                     && let Err(e) = persist_state.history.append_message(
                         &persist_folder,
@@ -464,6 +466,7 @@ async fn chat(
                             content: Some(text.into()),
                             tool_calls: None,
                             tool_call_id: None,
+                            reasoning: (!reasoning.is_empty()).then_some(reasoning),
                         },
                     )
                 {

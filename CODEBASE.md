@@ -145,6 +145,13 @@ main.rs — wires everything into AppState, starts server
   events (no `show_thinking` toggle — removed). The frontend shows the thinking block live while
   streaming, then collapses it to a small 💭 icon (`collapseThinking()` in `app.js`); clicking it
   expands again (`expandThinking()`). CSS: `.thinking.collapsed-icon .thinking-toggle`.
+  The reasoning is ALSO persisted: `accumulate_stream` (agents.rs) accumulates the reasoning
+  deltas and returns them; `run_agent_loop` concatenates them across rounds and returns them;
+  routes.rs stores them on the assistant `ChatMessage` as `reasoning` (only when non-empty).
+  On load, `addMessage(..., {reasoning})` renders a collapsed 💭 block via `addThinkingBlock()`
+  so the thinking survives a reload. The `reasoning` field is stripped from the request body
+  before it is sent to the model (`strip_reasoning` in albert.rs) — OpenAI-compatible endpoints
+  reject unknown message fields.
 - **Usage dashboard**: `GET /api/usage?days=N` (routes.rs `get_usage`, N clamped 1..=365, default
   30) proxies the Albert API: it calls `GET /v1/usage` **once per model** (the API only returns
   daily buckets, filtered by the `model` query param) and aggregates tokens/cost/requests/kWh/

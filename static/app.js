@@ -233,9 +233,43 @@ function addMessage(role, content, extra = {}) {
     wrap.appendChild(meta);
   }
   chatEl.appendChild(wrap);
+  // Persisted chain-of-thought: render a collapsed thinking block above the
+  // reply so the model's reasoning survives a reload.
+  if (role === "assistant" && extra.reasoning) {
+    addThinkingBlock(wrap, extra.reasoning);
+  }
   if (autoScrollEnabled) scrollToBottom();
   updateJumpLatest();
   return { wrap, bubble };
+}
+
+// Render a collapsed "thinking" block (chain-of-thought) above an assistant
+// message. Used when loading a persisted conversation: the reasoning was
+// saved on the message, so it is shown as a small 💭 icon that expands on
+// click — same look as the live streaming block.
+function addThinkingBlock(wrap, reasoning) {
+  const thinkingWrap = document.createElement("div");
+  thinkingWrap.className = "thinking collapsed-icon";
+  const header = document.createElement("button");
+  header.className = "thinking-toggle";
+  header.type = "button";
+  header.textContent = "💭";
+  header.title = "Show what the model thought";
+  const thinkingBody = document.createElement("div");
+  thinkingBody.className = "thinking-body collapsed";
+  const thinkingBubble = document.createElement("div");
+  thinkingBubble.className = "thinking-content";
+  thinkingBubble.textContent = reasoning;
+  thinkingBody.appendChild(thinkingBubble);
+  thinkingWrap.appendChild(header);
+  thinkingWrap.appendChild(thinkingBody);
+  header.addEventListener("click", () => {
+    const collapsed = thinkingBody.classList.toggle("collapsed");
+    header.textContent = collapsed ? "💭" : "▾ Thinking";
+    header.title = collapsed ? "Show what the model thought" : "";
+    thinkingWrap.classList.toggle("collapsed-icon", collapsed);
+  });
+  chatEl.insertBefore(thinkingWrap, wrap);
 }
 
 // Attach checkpoint icons to user messages. `state.checkpoints` entries have
@@ -844,6 +878,11 @@ async function sendMessage(steer = false) {
       meta.textContent = "⏹ Stopped — partial response saved";
       assistant.wrap.appendChild(meta);
       state.history.push({ role: "assistant", content: full || "(stopped)" });
+      // Tag the tool executions that ran before the stop with the partial
+      // reply's index so they stay attached to it (and survive a reload).
+      const assistantIndex = state.history.length - 1;
+      for (const exec of liveExecutions) exec.assistant_index = assistantIndex;
+      state.toolExecutions.push(...liveExecutions);
       await persistStopped(full);
     } else {
       assistant.bubble.textContent = `Error: ${e.message}`;
@@ -1109,7 +1148,7 @@ async function openConversation(folderName, convId) {
     resetHistoryNav();
     localStorage.setItem("folder", folderName);
     clearChat();
-    for (const m of state.history) addMessage(m.role, m.content);
+    for (const m of state.history) addMessage(m.role, m.content, { reasoning: m.reasoning });
     renderPersistedToolExecutions();
     highlightActive();
     loadCheckpoints();
@@ -1137,7 +1176,7 @@ async function switchFolder(name) {
       state.conversationId = last.id;
       state.history = last.messages || [];
       state.toolExecutions = last.tool_executions || [];
-      for (const m of state.history) addMessage(m.role, m.content);
+      for (const m of state.history) addMessage(m.role, m.content, { reasoning: m.reasoning });
       renderPersistedToolExecutions();
       loadCheckpoints();
     }
@@ -1277,7 +1316,7 @@ async function restoreCheckpoint(ckId) {
       state.toolExecutions = conv.tool_executions || [];
       resetHistoryNav();
       clearChat();
-      for (const m of state.history) addMessage(m.role, m.content);
+      for (const m of state.history) addMessage(m.role, m.content, { reasoning: m.reasoning });
       renderPersistedToolExecutions();
     }
     checkpointDialog.close();

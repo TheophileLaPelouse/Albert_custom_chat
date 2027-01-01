@@ -93,6 +93,7 @@ pub fn build_messages(
         content: Some(system.into()),
         tool_calls: None,
         tool_call_id: None,
+        reasoning: None,
     });
     messages.extend(history);
     messages
@@ -146,6 +147,7 @@ mod tests {
             content: Some("hi".into()),
             tool_calls: None,
             tool_call_id: None,
+            reasoning: None,
         }];
         let messages = build_messages(history.clone(), Some("ctx"), None, None);
         assert_eq!(messages.len(), 2);

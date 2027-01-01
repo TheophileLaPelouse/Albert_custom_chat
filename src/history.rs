@@ -546,6 +546,7 @@ mod tests {
             content: Some(content.to_string().into()),
             tool_calls: None,
             tool_call_id: None,
+            reasoning: None,
         }
     }
 

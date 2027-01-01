@@ -131,12 +131,14 @@ impl ThinkingAgent {
                     content: Some(system.to_string().into()),
                     tool_calls: None,
                     tool_call_id: None,
+                    reasoning: None,
                 },
                 ChatMessage {
                     role: "user".to_string(),
                     content: Some(user.to_string().into()),
                     tool_calls: None,
                     tool_call_id: None,
+                    reasoning: None,
                 },
             ],
             temperature: Some(0.2),
@@ -225,6 +227,7 @@ pub async fn compact_history(
         ),
         tool_calls: None,
         tool_call_id: None,
+        reasoning: None,
     });
     compacted.extend_from_slice(recent);
     compacted
@@ -332,12 +335,17 @@ pub async fn summarize_folder(
 /// as it arrives, so the caller can stream progress to the browser. They are
 /// async (returning a `BoxFuture`) so the caller can await sends to a channel
 /// instead of blocking the runtime thread.
+///
+/// Returns `(text, reasoning, tool_calls, usage)` — the reasoning is the
+/// concatenated chain-of-thought, kept separate from the visible text so the
+/// caller can persist it (the thinking block survives a reload).
 pub async fn accumulate_stream(
     mut stream: Pin<Box<dyn Stream<Item = Result<ChatChunk, AlbertError>> + Send>>,
     on_delta: &mut (dyn FnMut(&str) -> BoxFuture<'static, ()> + Send),
     on_thinking: &mut (dyn FnMut(&str) -> BoxFuture<'static, ()> + Send),
-) -> Result<(String, Vec<ToolCall>, Option<Usage>), AlbertError> {
+) -> Result<(String, String, Vec<ToolCall>, Option<Usage>), AlbertError> {
     let mut text = String::new();
+    let mut reasoning = String::new();
     let mut usage: Option<Usage> = None;
     // index -> (id, name, accumulated arguments)
     let mut tool_calls: Vec<(u32, String, String, String)> = Vec::new();
@@ -353,8 +361,9 @@ pub async fn accumulate_stream(
                 text.push_str(content);
                 on_delta(content).await;
             }
-            if let Some(reasoning) = &delta.reasoning {
-                on_thinking(reasoning).await;
+            if let Some(reasoning_delta) = &delta.reasoning {
+                reasoning.push_str(reasoning_delta);
+                on_thinking(reasoning_delta).await;
             }
             if let Some(deltas) = &delta.tool_calls {
                 for d in deltas {
@@ -395,7 +404,7 @@ pub async fn accumulate_stream(
             function: crate::albert::ToolCallFunction { name, arguments },
         })
         .collect();
-    Ok((text, calls, usage))
+    Ok((text, reasoning, calls, usage))
 }
 
 /// Run the agent loop: stream from the model; if it requests tool calls,
@@ -430,7 +439,7 @@ pub async fn run_agent_loop<F1, F2, F3, F4>(
     mut on_thinking: F2,
     mut on_tool_call: F3,
     mut on_tool_result: F4,
-) -> Result<(String, Option<Usage>, Vec<ToolExecution>), AlbertError>
+) -> Result<(String, String, Option<Usage>, Vec<ToolExecution>), AlbertError>
 where
     F1: FnMut(&str) -> BoxFuture<'static, ()> + Send + 'static,
     F2: FnMut(&str) -> BoxFuture<'static, ()> + Send + 'static,
@@ -452,6 +461,9 @@ where
     // Every tool execution (arguments + result) is recorded so the caller can
     // persist a debug trace of what happened.
     let mut executions: Vec<ToolExecution> = Vec::new();
+    // Chain-of-thought accumulated across all rounds, persisted by the caller
+    // so the thinking block survives a reload.
+    let mut all_reasoning = String::new();
 
     for _ in 0..max_iterations {
         // Each round sends the full history so far (including the tool
@@ -459,11 +471,12 @@ where
         loop_request.messages = messages.clone();
         let stream =
             stream_with_failover(state, loop_request.clone(), preferred_model.clone()).await?;
-        let (text, tool_calls, usage) =
+        let (text, reasoning, tool_calls, usage) =
             accumulate_stream(stream, &mut on_delta, &mut on_thinking).await?;
+        all_reasoning.push_str(&reasoning);
 
         if tool_calls.is_empty() {
-            return Ok((text, usage, executions));
+            return Ok((text, all_reasoning, usage, executions));
         }
 
         // The assistant message with the tool calls must be fed back so the
@@ -473,6 +486,7 @@ where
             content: None,
             tool_calls: Some(tool_calls.clone()),
             tool_call_id: None,
+            reasoning: None,
         });
 
         for tc in &tool_calls {
@@ -533,6 +547,7 @@ where
                 content: Some(Content::Text(content)),
                 tool_calls: None,
                 tool_call_id: Some(tc.id.clone()),
+                reasoning: None,
             });
         }
     }
@@ -547,8 +562,10 @@ where
     loop_request.tools = None;
     let stream =
         stream_with_failover(state, loop_request.clone(), preferred_model.clone()).await?;
-    let (text, _, usage) = accumulate_stream(stream, &mut on_delta, &mut on_thinking).await?;
-    Ok((text, usage, executions))
+    let (text, reasoning, _, usage) =
+        accumulate_stream(stream, &mut on_delta, &mut on_thinking).await?;
+    all_reasoning.push_str(&reasoning);
+    Ok((text, all_reasoning, usage, executions))
 }
 
 /// Parse a tool-call `arguments` string (JSON) into a value. Malformed JSON
@@ -692,6 +709,7 @@ mod tests {
             content: Some(content.to_string().into()),
             tool_calls: None,
             tool_call_id: None,
+            reasoning: None,
         }
     }
 
